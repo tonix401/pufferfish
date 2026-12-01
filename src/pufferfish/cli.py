@@ -49,13 +49,20 @@ def _serve(args: argparse.Namespace) -> int:
     verifier = make_verifier(args, store, public_url=public_url)
     app = server.build_app(store, public_url=public_url, allowed_hosts=args.allowed_host, verifier=verifier)
     print(f"pufferfish serving {public_url}/mcp (db: {args.db})", file=sys.stderr)
+    try:
+        _run_uvicorn(uvicorn, app, args)
+    finally:
+        store.close()
+    return 0
+
+
+def _run_uvicorn(uvicorn, app, args: argparse.Namespace) -> None:
     uvicorn.run(
         app, host=args.host, port=args.port,
         ssl_certfile=args.tls_cert, ssl_keyfile=args.tls_key, log_level="info",
         # Without a cap, uvicorn waits forever on lingering TLS keep-alive connections.
         timeout_graceful_shutdown=args.shutdown_timeout,
     )
-    return 0
 
 
 def _agent(args: argparse.Namespace) -> int:

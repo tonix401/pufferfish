@@ -9,7 +9,9 @@ def test_agent_add_prints_a_working_key_once(tmp_path, capsys):
     cli.main(["--db", str(path), "agent", "add", "alice", "--scopes", "read,write"])
     key = capsys.readouterr().out.strip().splitlines()[-1]
 
-    agent = auth.lookup(db.connect(path), key)
+    conn = db.connect(path)
+    agent = auth.lookup(conn, key)
+    conn.close()
     assert agent is not None and agent.name == "alice"
 
 
@@ -33,6 +35,7 @@ def test_audit_verify_exits_nonzero_on_tampering(tmp_path, capsys):
     conn = db.connect(path)
     conn.execute("DROP TRIGGER events_no_update")
     conn.execute("UPDATE events SET agent = 'mallory'")
+    conn.close()
 
     assert cli.main(["--db", path, "audit", "verify"]) == 1
     assert "seq 1" in capsys.readouterr().out

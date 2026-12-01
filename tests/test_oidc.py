@@ -160,7 +160,9 @@ def test_serve_builds_an_oidc_verifier_from_flags(tmp_path):
         "--db", str(tmp_path / "pf.db"), "serve", "--oidc-issuer", ISS, "--oidc-jwks-url", "http://x/jwks",
         "--oidc-agent-claim", "client_id",
     ])
-    v = cli.make_verifier(args, db.Store(args.db), public_url="https://hub.example")
+    store = db.Store(args.db)
+    v = cli.make_verifier(args, store, public_url="https://hub.example")
+    store.close()
 
     assert isinstance(v, oidc.ChainVerifier)
     assert v.jwt.audience == "https://hub.example/mcp" and v.jwt.agent_claim == "client_id"

@@ -64,10 +64,12 @@ def test_agent_lifecycle_is_audited(conn):
 
 async def test_token_verifier_maps_key_to_access_token(tmp_path, conn):
     key = auth.create_agent(conn, "alice", scopes=["read", "write"])
-    verifier = auth.ApiKeyVerifier(db.Store(tmp_path / "pf.db"))
+    store = db.Store(tmp_path / "pf.db")
+    verifier = auth.ApiKeyVerifier(store)
 
     tok = await verifier.verify_token(key)
     bad = await verifier.verify_token("pf_wrong")
+    store.close()
     assert tok is not None
 
     assert tok.client_id == "alice"

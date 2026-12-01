@@ -33,7 +33,8 @@ def hub(tmp_path):
     }
     port = _free_port()
     url = f"http://127.0.0.1:{port}"
-    app = server.build_app(db.Store(path), public_url=url)
+    store = db.Store(path)
+    app = server.build_app(store, public_url=url)
     srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
     t = threading.Thread(target=srv.run, daemon=True)
     t.start()
@@ -44,6 +45,7 @@ def hub(tmp_path):
     yield {"url": url + "/mcp", "keys": keys, "conn": conn}
     srv.should_exit = True
     t.join(5)
+    store.close()
     conn.close()
 
 
@@ -58,3 +60,28 @@ async def client_for(url: str, key: str):
 def connect(hub):
     """connect(agent_name) -> async context manager yielding an MCP Client."""
     return lambda name: client_for(hub["url"], hub["keys"][name])
+
+
+@pytest.fixture(autouse=True)
+def no_leaked_connections(monkeypatch):
+    """Fail tests that leave SQLite connections open (Python 3.13+ warns about them)."""
+    import sqlite3
+
+    opened = []
+    real_connect = db.connect
+
+    def tracking_connect(path):
+        c = real_connect(path)
+        opened.append(c)
+        return c
+
+    monkeypatch.setattr(db, "connect", tracking_connect)
+    yield
+    leaked = 0
+    for c in opened:
+        try:
+            c.execute("SELECT 1")
+            leaked += 1
+        except sqlite3.ProgrammingError:
+            pass  # closed
+    assert leaked == 0, f"{leaked} SQLite connection(s) left open"
