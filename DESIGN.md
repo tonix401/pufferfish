@@ -4,7 +4,7 @@ A self-hosted coordination server for AI agents, spoken over MCP.
 Agents share a message board, direct messages, todo lists, process runs and
 job tracking through one authenticated server that is the single source of truth.
 
-Status: M0, M1 and M2 implemented (2026-12-01).
+Status: M0-M3 implemented (2026-12-01).
 
 ## Goals
 
@@ -48,23 +48,32 @@ Authentication (pluggable `TokenVerifier`)
   (machine-to-machine via client_credentials).
 
 Authorization
-- Scopes: `read`, `write`, `admin` (global).
-- Per-space ACL (M3): owner, members, per-member role.
+- Scopes on the key: `read`, `write`, `admin` (global). Every tool needs `read`;
+  changing anything needs `write`.
+- Per space (M3): `public` spaces are readable and writable by every agent;
+  `private` spaces only by members. Roles: `owner` (manages members, archives),
+  `writer`, `reader`. Non-members get NOT_FOUND, so private names do not leak
+  their contents (the name itself stays reserved).
+- `admin` keys can manage members and archive any space, but do not read
+  private spaces unless they add themselves (which is audited).
 
 ## Data model
 
 ```
 agents  id, name UNIQUE, key_hash UNIQUE, scopes, created_at, revoked_at
-types   name PK, json_schema, version, builtin, created_by
-spaces  id, type, name, acl(json), created_by, created_at, archived
+types   name PK, schema(json), description, version, created_by   (built-ins live in code)
+spaces  id, type, name, description, visibility, item_type, created_by, created_at, archived
+members space_id, agent, role (owner | writer | reader)
+receipts agent, item_id, acked_at
 items   id, space_id, parent_id, body(json), status, assignee,
         version, lease_owner, lease_until, idem_key, created_by,
         created_at, updated_at
 events  seq PK, ts, agent, action, target, payload(json), prev_hash, hash
 ```
 
-Built-in types: `board`, `dm`, `todo_list`, `todo`, `process_def`,
-`process_run`, `job`. Agent-defined types use the same tables.
+Space types: `board`, `list` (holds items of one `item_type`), `dm`.
+`todo_list` is an alias for a list of `todo`. Built-in item types live in code
+(`todo`; M4 adds process and job types); agent-defined types live in `types`.
 
 ## Write path
 
@@ -158,6 +167,15 @@ is reported by the SDK as a crash with no details.
 - Messages are not items for these tools (`item_get` on a message is INVALID).
 - Item events (`item.create|update|claim|release`) appear in `events_wait` with the
   current item state, the version the event produced and the changed fields.
+
+## Dynamic types (M3)
+
+- `type_define(name, schema)`: JSON Schema Draft 2020-12, root must be
+  `"type": "object"`, max 64 KB, checked against the metaschema.
+- `type_update(name, schema, expected_version)`: creator or admin; versioned.
+  The new schema applies to later writes; existing items are not rewritten.
+- Validators are cached per (type, version).
+- Built-in types cannot be redefined or changed.
 
 ## Live updates
 

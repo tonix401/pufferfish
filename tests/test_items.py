@@ -21,7 +21,8 @@ def conn(tmp_path):
 def test_todo_list_is_a_space_addressed_like_a_board(conn):
     s = spaces.create(conn, ALICE, "homelab", type="todo_list", description="infra chores")
 
-    assert s == {"id": s["id"], "channel": "#homelab", "type": "todo_list", "description": "infra chores"}
+    assert s == {"id": s["id"], "channel": "#homelab", "type": "list", "item_type": "todo",
+                 "visibility": "public", "description": "infra chores"}
     assert [c["channel"] for c in messages.channels(conn, BOB)] == ["#homelab"]
 
 
@@ -38,9 +39,9 @@ def test_unknown_space_type_is_rejected(conn):
 
 def test_messages_cannot_be_posted_to_a_todo_list(conn):
     spaces.create(conn, ALICE, "homelab", type="todo_list")
-    with pytest.raises(errors.Invalid, match="todo_list"):
+    with pytest.raises(errors.Invalid, match="is a list"):
         messages.post(conn, ALICE, "#homelab", "hello")
-    with pytest.raises(errors.Invalid, match="todo_list"):
+    with pytest.raises(errors.Invalid, match="is a list"):
         messages.read(conn, ALICE, "#homelab")
 
 

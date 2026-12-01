@@ -32,7 +32,7 @@ def _resolve(conn: sqlite3.Connection, agent: Agent, channel: str, *, create: bo
     For DMs, returns None if the conversation does not exist yet and create is False.
     """
     if channel.startswith("#"):
-        return spaces.find_shared(conn, channel, type="board")
+        return spaces.find_shared(conn, agent, channel, type="board")
     if channel.startswith("@"):
         other = channel[1:]
         if other == agent.name:
@@ -50,7 +50,7 @@ def _resolve(conn: sqlite3.Connection, agent: Agent, channel: str, *, create: bo
                 (name, agent.name, audit.now()),
             )
             conn.executemany(
-                "INSERT INTO members (space_id, agent) VALUES (?, ?)",
+                "INSERT INTO members (space_id, agent, role) VALUES (?, ?, 'writer')",
                 [(cur.lastrowid, agent.name), (cur.lastrowid, other)],
             )
             audit.record(conn, agent=agent.name, action="space.create", target=f"space:{cur.lastrowid}",
@@ -107,6 +107,7 @@ def post(
                 return as_message(prev, channel_label(space["type"], space["name"], agent.name))
         space = _resolve(conn, agent, to, create=True)
         assert space is not None
+        spaces.require_write(conn, agent, space["id"], to)
         if reply_to is not None and not conn.execute(
             "SELECT 1 FROM items WHERE id = ? AND space_id = ?", (reply_to, space["id"])
         ).fetchone():

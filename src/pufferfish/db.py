@@ -91,6 +91,22 @@ MIGRATIONS: list[str] = [
     """
     CREATE UNIQUE INDEX spaces_shared_name ON spaces (name) WHERE type != 'dm';
     """,
+    # 4: agent-defined item types; lists carry their item type; member roles
+    """
+    CREATE TABLE types (
+        name         TEXT PRIMARY KEY,
+        schema       TEXT NOT NULL,             -- canonical JSON Schema
+        description  TEXT NOT NULL DEFAULT '',
+        version      INTEGER NOT NULL DEFAULT 1,
+        created_by   TEXT NOT NULL,
+        created_at   TEXT NOT NULL,
+        updated_at   TEXT NOT NULL
+    );
+
+    ALTER TABLE spaces ADD COLUMN item_type TEXT;
+    UPDATE spaces SET type = 'list', item_type = 'todo' WHERE type = 'todo_list';
+    UPDATE members SET role = 'writer' WHERE role = 'member';
+    """,
 ]
 
 

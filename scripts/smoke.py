@@ -93,6 +93,15 @@ async def main():
         fin = (await winner.call_tool("item_release", {"id": t["id"], "status": "done"})).structured_content
         print("released:", fin["status"], "version", fin["version"], "lease", fin["lease"])
 
+        # M3: agent-defined type in a private list
+        schema = {"type": "object", "properties": {"host": {"type": "string"}}, "required": ["host"]}
+        await c.call_tool("type_define", {"name": "patch", "schema": schema})
+        await c.call_tool("space_create", {"name": "patching", "type": "list", "item_type": "patch",
+                                           "visibility": "private"})
+        p = (await c.call_tool("item_create", {"space": "#patching", "body": {"host": "mre"}})).structured_content
+        hidden = await d.call_tool("item_get", {"id": p["id"]})
+        print("private item: owner sees", p["type"], p["body"], "| other agent:", hidden.content[0].text.split(": ", 1)[1])
+
 try:
     asyncio.run(main())
 finally:

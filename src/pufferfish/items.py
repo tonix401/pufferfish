@@ -11,44 +11,15 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from jsonschema import Draft202012Validator, FormatChecker
-
-from . import audit, db, errors, spaces
+from . import audit, db, errors, schemas, spaces
 from .auth import Agent
 
 STATUSES = ("open", "in_progress", "done", "cancelled")
 OPEN_STATUSES = ("open", "in_progress")
 
-# Item type per space type.
-ITEM_TYPES = {"todo_list": "todo"}
-
-SCHEMAS: dict[str, dict[str, Any]] = {
-    "todo": {
-        "type": "object",
-        "properties": {
-            "title": {"type": "string", "minLength": 1, "maxLength": 500},
-            "notes": {"type": "string", "maxLength": 16000},
-            "due": {"type": "string", "format": "date"},
-            "priority": {"type": "integer", "minimum": 1, "maximum": 5},
-            "tags": {"type": "array", "items": {"type": "string", "maxLength": 64}, "maxItems": 20},
-        },
-        "required": ["title"],
-        "additionalProperties": False,
-    },
-}
-_VALIDATORS = {name: Draft202012Validator(s, format_checker=FormatChecker()) for name, s in SCHEMAS.items()}
-
-
 def utcnow() -> datetime:
     """Clock used for leases; tests replace it."""
     return datetime.now(timezone.utc)
-
-
-def _validate(item_type: str, body: Any) -> None:
-    errs = sorted(_VALIDATORS[item_type].iter_errors(body), key=lambda e: list(e.path))
-    if errs:
-        detail = "; ".join(f"{'/'.join(map(str, e.path)) or 'body'}: {e.message}" for e in errs[:5])
-        raise errors.Invalid(f"invalid {item_type}: {detail}")
 
 
 def _check_status(status: str) -> None:
@@ -73,7 +44,7 @@ def as_item(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
         "space": "#" + row["s_name"],
-        "type": ITEM_TYPES[row["s_type"]],
+        "type": row["s_item_type"],
         "body": json.loads(row["body"]),
         "status": row["status"],
         "assignee": row["assignee"],
@@ -85,22 +56,27 @@ def as_item(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-_SELECT = "SELECT i.*, s.type AS s_type, s.name AS s_name FROM items i JOIN spaces s ON s.id = i.space_id"
+_SELECT = (
+    "SELECT i.*, s.type AS s_type, s.name AS s_name, s.item_type AS s_item_type"
+    " FROM items i JOIN spaces s ON s.id = i.space_id"
+)
 
 
 def _load(conn: sqlite3.Connection, agent: Agent, item_id: int) -> sqlite3.Row:
-    row = conn.execute(f"{_SELECT} WHERE i.id = :id AND {spaces.VISIBLE}", {"id": item_id, "me": agent.name}).fetchone()
+    row = conn.execute(
+        f"{_SELECT} WHERE i.id = :id AND s.archived = 0 AND {spaces.VISIBLE}", {"id": item_id, "me": agent.name}
+    ).fetchone()
     if row is None:
         raise errors.NotFound(f"no item {item_id}")
-    if row["s_type"] not in ITEM_TYPES:
+    if row["s_type"] != "list":
         raise errors.Invalid(f"item {item_id} is a message; use read")
     return row
 
 
-def _space_for_items(conn: sqlite3.Connection, space: str) -> sqlite3.Row:
-    row = spaces.find_shared(conn, space)
-    if row["type"] not in ITEM_TYPES:
-        raise errors.Invalid(f"{space} is a {row['type']}; items live in: {', '.join(ITEM_TYPES)}")
+def _space_for_items(conn: sqlite3.Connection, agent: Agent, space: str) -> sqlite3.Row:
+    row = spaces.find_shared(conn, agent, space)
+    if row["type"] != "list":
+        raise errors.Invalid(f"{space} is a {row['type']}; items live in lists")
     return row
 
 
@@ -117,9 +93,9 @@ def create(
                 if json.loads(prev["body"]) != body:
                     raise errors.Conflict(f"idem_key {idem_key!r} was already used for a different item")
                 return as_item(prev)
-        srow = _space_for_items(conn, space)
-        item_type = ITEM_TYPES[srow["type"]]
-        _validate(item_type, body)
+        srow = _space_for_items(conn, agent, space)
+        spaces.require_write(conn, agent, srow["id"], space)
+        schemas.validate(conn, srow["item_type"], body)
         _check_status(status)
         _check_assignee(conn, assignee)
         ts = audit.now()
@@ -145,7 +121,7 @@ def query(
     after_id: int = 0, limit: int = 50,
 ) -> list[dict[str, Any]]:
     """List items in a space. claimable: open/in_progress items without an active lease."""
-    srow = _space_for_items(conn, space)
+    srow = _space_for_items(conn, agent, space)
     where, params = ["i.space_id = ?", "i.id > ?"], [srow["id"], after_id]
     if claimable:
         # lease_until is stored in one fixed ISO format, so string comparison orders correctly.
@@ -178,8 +154,9 @@ def _merge(body: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _guard(row: sqlite3.Row, agent: Agent, expected_version: int | None) -> None:
-    """Reject writes based on a stale version, or to an item someone else holds a lease on."""
+def _guard(row: sqlite3.Row, agent: Agent, expected_version: int | None, conn: sqlite3.Connection) -> None:
+    """Reject writes without write access, based on a stale version, or to an item leased by someone else."""
+    spaces.require_write(conn, agent, row["space_id"], "#" + row["s_name"])
     if expected_version is not None and row["version"] != expected_version:
         current = audit.canonical(as_item(row))
         raise errors.Conflict(
@@ -215,11 +192,11 @@ def update(
     """Change an item. body is a merge patch (null removes a key); assignee "" unassigns."""
     with db.tx(conn):
         row = _load(conn, agent, item_id)
-        _guard(row, agent, expected_version)
+        _guard(row, agent, expected_version, conn)
         fields: dict[str, Any] = {}
         if body is not None:
             merged = _merge(json.loads(row["body"]), body)
-            _validate(ITEM_TYPES[row["s_type"]], merged)
+            schemas.validate(conn, row["s_item_type"], merged)
             fields["body"] = audit.canonical(merged)
         if status is not None:
             _check_status(status)
@@ -244,7 +221,7 @@ def claim(
         raise errors.Invalid(f"ttl_seconds must be between {MIN_TTL} and {MAX_TTL}")
     with db.tx(conn):
         row = _load(conn, agent, item_id)
-        _guard(row, agent, expected_version)
+        _guard(row, agent, expected_version, conn)
         if row["status"] not in OPEN_STATUSES:
             raise errors.Invalid(f"item {item_id} is {row['status']}; only open or in_progress items can be claimed")
         until = (utcnow() + timedelta(seconds=ttl_seconds)).isoformat(timespec="microseconds")
@@ -259,6 +236,7 @@ def release(
     """Give up your lease. Pass status="done" to finish; without status the item goes back to open."""
     with db.tx(conn):
         row = _load(conn, agent, item_id)
+        spaces.require_write(conn, agent, row["space_id"], "#" + row["s_name"])
         lease = _active_lease(row)
         if lease is None or lease["owner"] != agent.name:
             holder = f"held by {lease['owner']}" if lease else "not leased"

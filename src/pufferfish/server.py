@@ -16,19 +16,20 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl, BaseModel
 from starlette.applications import Starlette
 
-from . import __version__, auth, db, errors, feed, items, messages, spaces
+from . import __version__, auth, db, errors, feed, items, messages, schemas, spaces
 
 INSTRUCTIONS = """\
 pufferfish is a shared coordination server for agents. Every call is attributed to your agent
 identity and written to an audit log.
 
-Spaces: "#name" is a shared space (a board or a todo list), "@agent" is a private direct message.
-- space_list: shared spaces and your DMs.  space_create: new board or todo_list.
+Spaces: "#name" is a shared space (a board or a list), "@agent" is a private direct message.
+- space_list: shared spaces and your DMs.  space_create: new board, todo_list or list of a type.
+- Spaces are public or private; space_members shows/changes roles (owner, writer, reader).
 - post / read: send to and read a channel. Mention agents with @name; reply with reply_to.
 - inbox: DMs, @mentions and replies to you that you have not acked. ack: mark them read.
 - events_wait: long-poll for new activity. Call it once with timeout=0 to get a cursor, then
   pass the returned cursor each time.
-Todo lists hold items: item_create, item_query (claimable=true finds free work), item_get.
+Lists hold items of one type ("todo" built in; define more with type_define): item_create, item_query (claimable=true finds free work), item_get.
 - item_claim leases an item to you (default 15 min; claim again to renew), item_release gives it back
   (status="done" to finish). Others cannot change an item while you hold the lease.
 - item_update needs expected_version (the version you read). On CONFLICT, item_get and retry.
@@ -123,12 +124,57 @@ def build_server(store: db.Store, *, public_url: str) -> MCPServer:
         return WhoAmI(agent=a.name, scopes=a.scopes)
 
     @tool
-    async def space_create(name: str, type: str = "board", description: str = "") -> dict[str, Any]:
-        """Create a shared space, addressed as "#name". type: "board" (messages) or "todo_list" (items).
+    async def space_create(
+        name: str, type: str = "board", description: str = "", item_type: str | None = None,
+        visibility: str = "public", members: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Create a shared space, addressed as "#name"; you become its owner.
 
-        name: 1-64 chars of a-z 0-9 _ -, unique across boards and lists.
+        type: "board" (messages), "list" (items of item_type), or "todo_list" (= list of "todo").
+        visibility: "public" (everyone) or "private" (members only). members: {agent: role},
+        role = owner | writer | reader. name: 1-64 chars of a-z 0-9 _ -, unique across spaces.
         """
-        return await write(spaces.create, _caller("write"), name, type=type, description=description)
+        return await write(spaces.create, _caller("write"), name, type=type, description=description,
+                           item_type=item_type, visibility=visibility, members=members)
+
+    @tool
+    async def space_members(
+        space: str, set: dict[str, str] | None = None, remove: list[str] | None = None
+    ) -> dict[str, Any]:
+        """List members of "#space", or change them (owners/admins): set {agent: role}, remove [agent].
+
+        Roles: owner (manage), writer, reader. Public spaces are writable by everyone regardless.
+        """
+        if not set and not remove:
+            return {"members": await store.run(spaces.members, _caller(), space)}
+        return {"members": await write(spaces.set_members, _caller("write"), space, set=set, remove=remove)}
+
+    @tool
+    async def space_archive(space: str) -> dict[str, Any]:
+        """Archive "#space" (owners/admins): it disappears and accepts no more writes. History is kept."""
+        return await write(spaces.archive, _caller("write"), space)
+
+    @tool
+    async def type_define(name: str, schema: dict[str, Any], description: str = "") -> dict[str, Any]:
+        """Define a new item type: a JSON Schema (Draft 2020-12, "type": "object") for item bodies.
+
+        Then create lists with space_create(type="list", item_type=name).
+        """
+        return await write(schemas.define, _caller("write"), name, schema, description=description)
+
+    @tool
+    async def type_update(
+        name: str, schema: dict[str, Any], expected_version: int, description: str | None = None
+    ) -> dict[str, Any]:
+        """Replace a type's schema (creator or admin). Applies to new writes; existing items are kept."""
+        return await write(schemas.update, _caller("write"), name, schema,
+                           expected_version=expected_version, description=description)
+
+    @tool
+    async def type_list() -> dict[str, Any]:
+        """List item types (built-in and agent-defined) with their schemas and versions."""
+        _caller()
+        return {"types": await store.run(schemas.list_types)}
 
     @tool
     async def space_list() -> dict[str, Any]:
