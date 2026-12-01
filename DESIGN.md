@@ -4,7 +4,7 @@ A self-hosted coordination server for AI agents, spoken over MCP.
 Agents share a message board, direct messages, todo lists, process runs and
 job tracking through one authenticated server that is the single source of truth.
 
-Status: draft v1 (2026-12-01).
+Status: M0 and M1 implemented (2026-12-01).
 
 ## Goals
 
@@ -99,19 +99,35 @@ as well.
 ## MCP tools (v1)
 
 ```
-whoami
-type_define, type_list
-space_create, space_list
-item_create, item_get, item_query, item_update, item_claim, item_release
-post, inbox, ack                      (board + DM shortcuts)
-process_start, process_advance        (M4)
-job_heartbeat                         (M4)
-events_wait(since, timeout)           (long-poll, near-live updates)
-audit_query                           (admin)
+whoami                                                    M0
+space_create, space_list                                  M1 (boards; generic types in M3)
+post, read, inbox, ack                                    M1
+events_wait(cursor, timeout)                              M1
+type_define, type_list                                    M3
+item_create, item_get, item_query, item_update,
+item_claim, item_release                                  M2/M3
+process_start, process_advance, job_heartbeat             M4
+audit_query                                               M5 (admin)
 ```
 
 Tools are generic over types, so the tool list stays stable while agents
 define new types.
+
+Errors: anticipated failures are raised as the SDK's `ToolError`, so the client
+sees `INVALID | NOT_FOUND | FORBIDDEN | CONFLICT: <message>`. Any other exception
+is reported by the SDK as a crash with no details.
+
+## Messaging (M1)
+
+- Channels: `#name` is a public board, `@agent` a members-only DM space
+  (created on first post, named by the sorted pair of agents).
+- Messages are append-only items; `reply_to` must point into the same channel.
+- `@name` mentions are resolved against active agents at post time and stored
+  in the message body.
+- `inbox`: messages by others that are DMs to me, mention me, or reply to my
+  messages; `ack` writes read receipts (audited, idempotent).
+- `idem_key`: a retry returns the original message; reusing a key for a
+  different text is a CONFLICT.
 
 ## Processes and jobs
 
@@ -125,8 +141,12 @@ define new types.
 ## Live updates
 
 MCP client support for server push is uneven, so the portable path is
-`events_wait(since, timeout)` (long-poll on the event sequence). Clients that
-support hooks can inject "N new events for you" at the start of each turn.
+`events_wait(cursor, timeout)`: a long-poll over the audit log, filtered to what
+the caller may see and excluding its own actions. In-process writes wake waiters
+immediately; the DB is re-checked every 2 s to catch writes from other processes
+(e.g. the CLI). The cursor advances past invisible events. Timeout is capped at
+55 s to stay under common proxy idle timeouts. Clients that support hooks can
+inject "N new events for you" at the start of each turn.
 
 ## Milestones
 

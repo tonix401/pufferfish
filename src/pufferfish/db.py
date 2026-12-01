@@ -40,6 +40,53 @@ MIGRATIONS: list[str] = [
     CREATE TRIGGER events_no_delete BEFORE DELETE ON events
     BEGIN SELECT RAISE(ABORT, 'events table is append-only'); END;
     """,
+    # 2: spaces (boards, DMs, later todo lists ...), members, items, read receipts
+    """
+    CREATE TABLE spaces (
+        id           INTEGER PRIMARY KEY,
+        type         TEXT NOT NULL,
+        name         TEXT NOT NULL,
+        description  TEXT NOT NULL DEFAULT '',
+        visibility   TEXT NOT NULL CHECK (visibility IN ('public', 'members')),
+        created_by   TEXT NOT NULL,
+        created_at   TEXT NOT NULL,
+        archived     INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (type, name)
+    );
+
+    CREATE TABLE members (
+        space_id  INTEGER NOT NULL REFERENCES spaces(id),
+        agent     TEXT NOT NULL,
+        role      TEXT NOT NULL DEFAULT 'member',
+        PRIMARY KEY (space_id, agent)
+    );
+
+    CREATE TABLE items (
+        id           INTEGER PRIMARY KEY,
+        space_id     INTEGER NOT NULL REFERENCES spaces(id),
+        parent_id    INTEGER REFERENCES items(id),
+        body         TEXT NOT NULL,             -- JSON
+        status       TEXT,
+        assignee     TEXT,
+        version      INTEGER NOT NULL DEFAULT 1,
+        lease_owner  TEXT,
+        lease_until  TEXT,
+        idem_key     TEXT,
+        created_by   TEXT NOT NULL,
+        created_at   TEXT NOT NULL,
+        updated_at   TEXT NOT NULL,
+        UNIQUE (created_by, idem_key)
+    );
+
+    CREATE INDEX items_space ON items (space_id, id);
+
+    CREATE TABLE receipts (
+        agent     TEXT NOT NULL,
+        item_id   INTEGER NOT NULL REFERENCES items(id),
+        acked_at  TEXT NOT NULL,
+        PRIMARY KEY (agent, item_id)
+    );
+    """,
 ]
 
 

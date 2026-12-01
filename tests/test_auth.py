@@ -73,3 +73,9 @@ async def test_token_verifier_maps_key_to_access_token(tmp_path, conn):
     assert tok.client_id == "alice"
     assert tok.scopes == ["read", "write"]
     assert bad is None
+
+
+@pytest.mark.parametrize("name", ["", "Alice", "a b", "@bob", "x" * 65])
+def test_agent_names_must_be_addressable(conn, name):
+    with pytest.raises(auth.AuthError, match="name"):
+        auth.create_agent(conn, name, scopes=["read"])

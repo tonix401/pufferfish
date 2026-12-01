@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
 import sqlite3
 from dataclasses import dataclass
@@ -13,6 +14,8 @@ from . import audit, db
 
 SCOPES = ("read", "write", "admin")
 KEY_PREFIX = "pf_"
+# Agent names appear in "@name" mentions and DM channels, so they share the channel-name rules.
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
 class AuthError(Exception):
@@ -32,6 +35,8 @@ def _hash(key: str) -> str:
 
 def create_agent(conn: sqlite3.Connection, name: str, *, scopes: list[str], by: str = "system") -> str:
     """Create an agent and return its API key. The key is not stored and cannot be shown again."""
+    if not NAME_RE.match(name):
+        raise AuthError(f"invalid agent name {name!r}: use 1-64 of a-z 0-9 _ -, starting with a letter or digit")
     bad = [s for s in scopes if s not in SCOPES]
     if bad:
         raise AuthError(f"unknown scope(s): {', '.join(bad)}; valid: {', '.join(SCOPES)}")

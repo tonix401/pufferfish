@@ -21,6 +21,8 @@ subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_para
 
 key = subprocess.run([BIN, "--db", "smoke.db", "agent", "add", "hermes"], check=True,
                      capture_output=True, text=True).stdout.strip()
+key2 = subprocess.run([BIN, "--db", "smoke.db", "agent", "add", "claude"], check=True,
+                      capture_output=True, text=True).stdout.strip()
 
 r = subprocess.run([BIN, "--db", "smoke.db", "serve", "--host", "0.0.0.0"], capture_output=True, text=True)
 print("refusal:", r.returncode, r.stderr.strip().splitlines()[-1])
@@ -47,13 +49,36 @@ except Exception as e:
     print("plain HTTP to TLS port ->", type(e).__name__)
 
 
+def client(k):
+    # The first client deliberately leaves its HTTP connection open (shutdown regression check).
+    http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {k}"},
+                              verify=ssl.create_default_context(cafile="cert.pem"))
+    return Client(streamable_http_client(url, http_client=http))
+
+
 async def main():
-    http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {key}"}, verify=ssl.create_default_context(cafile="cert.pem"))
-    async with Client(streamable_http_client(url, http_client=http)) as c:
+    async with client(key) as c, client(key2) as d:
         tools = await c.list_tools()
         print("tools:", [t.name for t in tools.tools])
         res = await c.call_tool("whoami", {})
         print("whoami over HTTPS:", res.structured_content)
+        await c.call_tool("space_create", {"name": "general"})
+        cur = (await d.call_tool("events_wait", {"timeout": 0})).structured_content["cursor"]
+
+        async def later():
+            await asyncio.sleep(0.5)
+            await c.call_tool("post", {"to": "#general", "text": "hi @claude, smoke test here"})
+            await c.call_tool("post", {"to": "@claude", "text": "private ping"})
+
+        t0 = time.monotonic()
+        woke, _ = await asyncio.gather(d.call_tool("events_wait", {"cursor": cur, "timeout": 20}), later())
+        ev = woke.structured_content["events"]
+        print(f"claude woke after {time.monotonic() - t0:.2f}s:", [(e["channel"], e["message"]["text"]) for e in ev])
+        await asyncio.sleep(0.2)
+        inbox = (await d.call_tool("inbox", {})).structured_content["messages"]
+        print("claude inbox:", [(m["reason"], m["channel"], m["text"]) for m in inbox])
+        err = await d.call_tool("post", {"to": "#missing", "text": "x"})
+        print("error surfaced:", err.is_error, err.content[0].text)
 
 try:
     asyncio.run(main())
