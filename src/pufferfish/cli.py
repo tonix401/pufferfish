@@ -21,6 +21,18 @@ def check_bind(host: str, *, tls: bool, insecure: bool) -> None:
         )
 
 
+def make_verifier(args: argparse.Namespace, store: db.Store, *, public_url: str):
+    """API keys always work; with --oidc-issuer, JWTs from that issuer work too."""
+    keys = auth.ApiKeyVerifier(store)
+    if not args.oidc_issuer:
+        return keys
+    from . import oidc
+
+    jwt = oidc.JwtVerifier(store, issuer=args.oidc_issuer, audience=args.oidc_audience or public_url + "/mcp",
+                           jwks_url=args.oidc_jwks_url, agent_claim=args.oidc_agent_claim)
+    return oidc.ChainVerifier(keys, jwt)
+
+
 def _serve(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -33,7 +45,9 @@ def _serve(args: argparse.Namespace) -> int:
     scheme = "https" if tls else "http"
     host = f"[{args.host}]" if ":" in args.host else args.host
     public_url = args.public_url or f"{scheme}://{host}:{args.port}"
-    app = server.build_app(db.Store(args.db), public_url=public_url, allowed_hosts=args.allowed_host)
+    store = db.Store(args.db)
+    verifier = make_verifier(args, store, public_url=public_url)
+    app = server.build_app(store, public_url=public_url, allowed_hosts=args.allowed_host, verifier=verifier)
     print(f"pufferfish serving {public_url}/mcp (db: {args.db})", file=sys.stderr)
     uvicorn.run(
         app, host=args.host, port=args.port,
@@ -85,12 +99,24 @@ def _job(args: argparse.Namespace) -> int:
 
 
 def _audit(args: argparse.Namespace) -> int:
-    conn = db.connect(args.db)
-    try:
-        ok, bad = audit.verify(conn)
-        n = conn.execute("SELECT count(*) FROM events").fetchone()[0]
-    finally:
-        conn.close()
+    import json
+
+    if args.audit_cmd == "verify" and args.file:
+        with open(args.file) as f:
+            rows = [json.loads(line) for line in f if line.strip()]
+        ok, bad = audit.verify_rows(rows)
+        n = len(rows)
+    else:
+        conn = db.connect(args.db)
+        try:
+            if args.audit_cmd == "export":
+                for line in audit.export(conn):
+                    print(line)
+                return 0
+            ok, bad = audit.verify(conn)
+            n = conn.execute("SELECT count(*) FROM events").fetchone()[0]
+        finally:
+            conn.close()
     if ok:
         print(f"audit chain ok ({n} events)")
         return 0
@@ -113,6 +139,10 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--allowed-host", action="append", help="extra allowed Host header (repeatable)")
     s.add_argument("--shutdown-timeout", type=float, default=5.0,
                    help="seconds to wait for open client connections on shutdown")
+    s.add_argument("--oidc-issuer", help="also accept JWTs from this OIDC issuer (needs the 'oidc' extra)")
+    s.add_argument("--oidc-audience", help="expected aud claim (default: <public url>/mcp)")
+    s.add_argument("--oidc-jwks-url", help="JWKS URL (default: from the issuer's discovery document)")
+    s.add_argument("--oidc-agent-claim", default="sub", help="claim holding the agent name (default: sub)")
     s.set_defaults(fn=_serve)
 
     a = sub.add_parser("agent", help="manage agents and API keys")
@@ -138,7 +168,9 @@ def parser() -> argparse.ArgumentParser:
 
     au = sub.add_parser("audit", help="audit log tools")
     ausub = au.add_subparsers(dest="audit_cmd", required=True)
-    ausub.add_parser("verify", help="recompute the hash chain")
+    v = ausub.add_parser("verify", help="recompute the hash chain (of the DB, or of an export with --file)")
+    v.add_argument("--file", help="verify a JSONL export instead of the database")
+    ausub.add_parser("export", help="write the audit log as JSON lines to stdout")
     au.set_defaults(fn=_audit)
     return p
 

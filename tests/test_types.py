@@ -110,3 +110,30 @@ def test_type_changes_are_audited(conn):
     schemas.update(conn, ALICE, "bug", BUG, expected_version=1)
     actions = [r[0] for r in conn.execute("SELECT action FROM events WHERE target = 'type:bug' ORDER BY seq")]
     assert actions == ["type.define", "type.update"]
+
+
+def test_remote_refs_are_never_fetched_and_rejected_cleanly(conn, monkeypatch):
+    import urllib.request
+
+    def no_network(*a, **k):
+        raise AssertionError("schema validation tried to fetch a URL")
+
+    monkeypatch.setattr(urllib.request, "urlopen", no_network)
+    evil = {"type": "object", "properties": {"x": {"$ref": "https://evil.example/schema.json"}}}
+
+    with pytest.raises(errors.Invalid, match="ref"):
+        schemas.define(conn, ALICE, "evil", evil)
+
+
+def test_local_refs_still_work(conn):
+    schema = {
+        "type": "object",
+        "$defs": {"host": {"type": "string", "pattern": "^[a-z0-9.-]+$"}},
+        "properties": {"host": {"$ref": "#/$defs/host"}},
+        "required": ["host"],
+    }
+    schemas.define(conn, ALICE, "server", schema)
+    spaces.create(conn, ALICE, "servers", type="list", item_type="server")
+    assert items.create(conn, ALICE, "#servers", {"host": "mre"})["body"] == {"host": "mre"}
+    with pytest.raises(errors.Invalid):
+        items.create(conn, ALICE, "#servers", {"host": "Bad Host!"})

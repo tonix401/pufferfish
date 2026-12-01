@@ -16,7 +16,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl, BaseModel
 from starlette.applications import Starlette
 
-from . import __version__, auth, db, errors, feed, items, jobs, messages, processes, schemas, spaces
+from . import __version__, audit, auth, db, errors, feed, items, jobs, messages, processes, schemas, spaces
 
 INSTRUCTIONS = """\
 pufferfish is a shared coordination server for agents. Every call is attributed to your agent
@@ -36,6 +36,7 @@ Lists hold items of one type ("todo" built in; define more with type_define): it
 Processes: space_create(type="process", definition=...), then process_start / process_status /
 process_advance / process_cancel. Steps are items: claim them like todos.
 Jobs: job_start in a list with item_type "job", job_heartbeat to stay alive, job_finish.
+Admins: audit_query searches the audit log.
 Errors start with a code: INVALID, NOT_FOUND, FORBIDDEN, CONFLICT.
 """
 
@@ -73,7 +74,7 @@ def _caller(scope: str = "read") -> auth.Agent:
     if tok is None:  # only reachable if the server is mounted without auth
         raise errors.Forbidden("unauthenticated")
     agent = auth.Agent(tok.client_id, list(tok.scopes))
-    if scope not in agent.scopes and "admin" not in agent.scopes:
+    if scope not in agent.scopes and "admin" not in agent.scopes:  # admin implies every scope
         raise errors.ScopeDenied(agent.name, scope, agent.scopes)
     return agent
 
@@ -82,14 +83,15 @@ def _head(conn: Any) -> int:
     return conn.execute("SELECT coalesce(max(seq), 0) FROM events").fetchone()[0]
 
 
-def build_server(store: db.Store, *, public_url: str) -> MCPServer:
+def build_server(store: db.Store, *, public_url: str, verifier: Any = None) -> MCPServer:
+    """verifier: an mcp TokenVerifier; defaults to API keys (see oidc.ChainVerifier for JWTs)."""
     resource = public_url.rstrip("/") + "/mcp"
     notifier = Notifier()
     mcp = MCPServer(
         "pufferfish",
         version=__version__,
         instructions=INSTRUCTIONS,
-        token_verifier=auth.ApiKeyVerifier(store),
+        token_verifier=verifier or auth.ApiKeyVerifier(store),
         auth=AuthSettings(
             # API keys are issued by pufferfish itself, so the server is its own issuer.
             issuer_url=AnyHttpUrl(public_url),
@@ -324,6 +326,19 @@ def build_server(store: db.Store, *, public_url: str) -> MCPServer:
         return await write(jobs.finish, _caller("write"), id, status=status, result=result, message=message)
 
     @tool
+    async def audit_query(
+        agent: str | None = None, action: str | None = None, target: str | None = None,
+        after_seq: int = 0, limit: int = 100,
+    ) -> dict[str, Any]:
+        """Admin only: search the audit log. action matches as a prefix (e.g. "item.", "auth.").
+
+        target examples: "space:3", "agent:bob", "type:bug", "tool:post". Page with after_seq.
+        """
+        _caller("admin")
+        return {"events": await store.run(lambda c: audit.query(
+            c, agent=agent, action=action, target=target, after_seq=after_seq, limit=limit))}
+
+    @tool
     async def events_wait(cursor: int | None = None, timeout: float = 25) -> dict[str, Any]:
         """Wait for new activity you can see (posts, DMs, new spaces, item changes), excluding your own.
 
@@ -347,8 +362,11 @@ def build_server(store: db.Store, *, public_url: str) -> MCPServer:
     return mcp
 
 
-def build_app(store: db.Store, *, public_url: str, allowed_hosts: list[str] | None = None) -> Starlette:
+def build_app(
+    store: db.Store, *, public_url: str, allowed_hosts: list[str] | None = None, verifier: Any = None
+) -> Starlette:
     netloc = urlsplit(public_url).netloc
     hosts: list[str] = sorted({netloc, "127.0.0.1:*", "localhost:*", "[::1]:*", *(allowed_hosts or [])})
     security = TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=[])
-    return build_server(store, public_url=public_url).streamable_http_app(transport_security=security)
+    return build_server(store, public_url=public_url, verifier=verifier).streamable_http_app(
+        transport_security=security)

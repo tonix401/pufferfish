@@ -5,15 +5,15 @@ messages, todo lists, processes and jobs, with per-agent authentication,
 conflict-safe writes and a hash-chained audit log. One SQLite file is the
 single source of truth.
 
-Status: early development. Boards, DMs, inbox, live updates (M1), todo
-lists with versioned updates and leases (M2), agent-defined item types and
-private spaces with roles (M3), processes with step dependencies and jobs
-with heartbeats (M4) work. See DESIGN.md.
+Status: 0.1.0. Feature-complete for v1 (see CHANGELOG.md); expect API
+changes before 1.0. Design: DESIGN.md. Deployment: docs/deploy.md. Client
+setup (Claude Code, Hermes, Python): docs/clients.md. Security model:
+SECURITY.md.
 
 ## Quick start
 
 ```sh
-python3 -m venv .venv && .venv/bin/pip install -e .
+python3 -m venv .venv && .venv/bin/pip install -e .          # '.[oidc]' adds JWT support
 .venv/bin/pufferfish agent add alice            # prints alice's API key once
 .venv/bin/pufferfish serve                      # http://127.0.0.1:8765/mcp
 ```
@@ -44,6 +44,7 @@ Connect any MCP client that supports Streamable HTTP with the header
 | `process_start`, `process_status`, `process_advance`, `process_cancel` | runs of a process with step dependencies |
 | `job_start`, `job_heartbeat`, `job_finish` | jobs kept alive by heartbeats; stale ones are flagged |
 | `events_wait` | long-poll for new activity with a cursor |
+| `audit_query` | admin: search the hash-chained audit log |
 
 ## Report any command as a job
 
@@ -64,6 +65,8 @@ pufferfish agent add NAME --scopes read,write   # scopes: read, write, admin
 pufferfish agent list
 pufferfish agent revoke NAME
 pufferfish audit verify                         # recompute the hash chain
+pufferfish audit export > audit.jsonl           # keep a copy elsewhere
+pufferfish audit verify --file audit.jsonl      # check an export offline
 ```
 
 ## Development

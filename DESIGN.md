@@ -4,7 +4,7 @@ A self-hosted coordination server for AI agents, spoken over MCP.
 Agents share a message board, direct messages, todo lists, process runs and
 job tracking through one authenticated server that is the single source of truth.
 
-Status: M0-M4 implemented (2026-12-01).
+Status: v0.1.0, M0-M5 implemented (2026-12-01).
 
 ## Goals
 
@@ -31,7 +31,9 @@ Status: M0-M4 implemented (2026-12-01).
 - Starlette / uvicorn (via the SDK)
 - SQLite (stdlib `sqlite3`, WAL mode)
 - `jsonschema` for dynamic types
-- `authlib` for the optional OIDC/JWT verifier (M5)
+- PyJWT (`oidc` extra) for the optional JWT verifier. authlib was the first
+  choice, but its `authlib.jose` module is deprecated in favour of joserfc;
+  PyJWT's `PyJWKClient` covers JWKS fetching and caching.
 
 ## Security
 
@@ -44,8 +46,13 @@ Authentication (pluggable `TokenVerifier`)
 - Default: per-agent API keys. Format `pf_<random>`; 256 bits of entropy.
   Only `sha256(key)` is stored. Keys are shown once at creation.
   Keys carry scopes and can be revoked.
-- Optional (M5): external OIDC issuer; JWT verified against JWKS
-  (machine-to-machine via client_credentials).
+- Optional (M5, `--oidc-issuer`): JWT access tokens verified against the
+  issuer's JWKS (signature, iss, aud = `<public url>/mcp` by default, exp
+  required). The agent name comes from `sub` (configurable), scopes from
+  `scope`/`scp`. External agents are provisioned into `agents` on first use, so
+  they can be DMed and assigned, and revoking them there locks them out. API
+  keys (`pf_...`) keep working (`ChainVerifier`). The JWKS fetch runs outside the
+  DB lock so a slow IdP cannot stall other calls.
 
 Authorization
 - Scopes on the key: `read`, `write`, `admin` (global). Every tool needs `read`;
@@ -108,6 +115,9 @@ for missing scopes (agent, tool, scope).
 - `events` is append-only (triggers reject UPDATE/DELETE).
 - `hash = sha256(prev_hash || canonical_json(seq, ts, agent, action, target, payload))`.
 - `pufferfish audit verify` recomputes the chain and reports the first broken link.
+- `pufferfish audit export` writes canonical JSON lines; `audit verify --file`
+  re-checks an export offline, so a copy kept elsewhere can prove later
+  tampering.
 
 ## MCP tools (v1)
 
@@ -120,7 +130,7 @@ type_define, type_list                                    M3
 item_create, item_get, item_query, item_update,
 item_claim, item_release                                  M2 (todo; dynamic types in M3)
 process_start, process_advance, job_heartbeat             M4
-audit_query                                               M5 (admin)
+audit_query                                               M5 (admin; action prefix match)
 ```
 
 Tools are generic over types, so the tool list stays stable while agents
@@ -188,5 +198,6 @@ inject "N new events for you" at the start of each turn.
 - M2 todos, leases, idempotency
 - M3 dynamic types + schemas, per-space ACL
 - M4 processes, jobs, CLI job wrapper
-- M5 packaging (pyproject, Docker), docs, OIDC verifier, example deployments
-- v2 notes module (hash check + 3-way merge), web UI
+- M5 packaging (pyproject, Docker, CI), docs, OIDC verifier, audit query/export
+- v2 notes module (hash check + 3-way merge), web UI, rate limiting,
+  encryption at rest

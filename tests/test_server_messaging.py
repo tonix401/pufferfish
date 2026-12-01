@@ -135,3 +135,14 @@ async def test_scope_denials_are_audited(hub, connect):
     assert row is not None, "denied call was not audited"
     assert (row["agent"], row["target"]) == ("viewer", "tool:space_create")
     assert '"scope":"write"' in row["payload"]
+
+
+async def test_audit_query_is_admin_only(connect):
+    async with connect("alice") as a:
+        await a.call_tool("space_create", {"name": "general"})
+        denied = await a.call_tool("audit_query", {})
+    async with connect("root") as r:
+        rows = (await r.call_tool("audit_query", {"agent": "alice", "action": "space."})).structured_content
+
+    assert "FORBIDDEN" in error_text(denied)
+    assert [(e["agent"], e["action"]) for e in rows["events"]] == [("alice", "space.create")]

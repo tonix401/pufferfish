@@ -1,0 +1,48 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e '.[dev]'
+      - run: python -m pytest -q
+      - name: wheel installs and runs
+        run: |
+          python -m pip wheel . --no-deps -w dist
+          python -m venv /tmp/wheel-venv
+          /tmp/wheel-venv/bin/pip install dist/pufferfish-*.whl
+          /tmp/wheel-venv/bin/pufferfish --help
+          /tmp/wheel-venv/bin/pufferfish --db /tmp/ci.db agent add ci
+          /tmp/wheel-venv/bin/pufferfish --db /tmp/ci.db audit verify
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t pufferfish:ci .
+      - run: docker run --rm pufferfish:ci --help
+      - name: container serves TLS and rejects requests without a key
+        run: |
+          mkdir certs
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+            -subj /CN=localhost -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+            -keyout certs/key.pem -out certs/cert.pem
+          chmod 644 certs/*.pem
+          docker run -d --name pf -p 8765:8765 -v "$PWD/certs:/certs:ro" pufferfish:ci
+          timeout 30 bash -c 'until curl -s --cacert certs/cert.pem https://127.0.0.1:8765/mcp -o /dev/null; do sleep 0.5; done'
+          code=$(curl -s --cacert certs/cert.pem -o /dev/null -w '%{http_code}' -X POST https://127.0.0.1:8765/mcp)
+          echo "no-key request -> $code"; test "$code" = 401
+          docker exec pf pufferfish agent add ci > /dev/null
+          docker exec pf pufferfish audit verify
+          docker logs pf 2>&1 | tail -5

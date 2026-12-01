@@ -52,3 +52,32 @@ def test_failed_transaction_writes_no_event(conn):
             raise RuntimeError("boom")
 
     assert conn.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+
+
+def test_query_filters_and_pages_events(conn):
+    with db.tx(conn):
+        audit.record(conn, agent="alice", action="message.post", target="space:1", payload={"item": 1})
+        audit.record(conn, agent="bob", action="item.claim", target="space:2", payload={"item": 2})
+        audit.record(conn, agent="alice", action="item.update", target="space:2", payload={"item": 2})
+
+    assert [e["seq"] for e in audit.query(conn, agent="alice")] == [1, 3]
+    assert [e["seq"] for e in audit.query(conn, action="item.")] == [2, 3]          # prefix match
+    assert [e["seq"] for e in audit.query(conn, target="space:2", after_seq=2)] == [3]
+    assert [e["seq"] for e in audit.query(conn, limit=1)] == [1]
+    e = audit.query(conn, agent="bob")[0]
+    assert e["payload"] == {"item": 2} and len(e["hash"]) == 64
+
+
+def test_export_is_jsonl_that_verifies_offline(conn, tmp_path):
+    with db.tx(conn):
+        for i in range(3):
+            audit.record(conn, agent="a", action="x", target="t", payload={"i": i})
+
+    lines = list(audit.export(conn))
+
+    import json
+    rows = [json.loads(line) for line in lines]
+    assert [r["seq"] for r in rows] == [1, 2, 3]
+    assert audit.verify_rows(rows) == (True, None)
+    rows[1]["payload"] = {"i": 42}
+    assert audit.verify_rows(rows) == (False, 2)

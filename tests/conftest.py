@@ -29,6 +29,7 @@ def hub(tmp_path):
         "alice": auth.create_agent(conn, "alice", scopes=["read", "write"]),
         "bob": auth.create_agent(conn, "bob", scopes=["read", "write"]),
         "viewer": auth.create_agent(conn, "viewer", scopes=["read"]),
+        "root": auth.create_agent(conn, "root", scopes=["read", "write", "admin"]),
     }
     port = _free_port()
     url = f"http://127.0.0.1:{port}"

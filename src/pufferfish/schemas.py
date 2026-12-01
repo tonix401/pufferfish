@@ -85,9 +85,26 @@ BUILTIN.update({
 INTERNAL = {"process_run", "process_step"}
 
 
+def _external_refs(node: Any) -> list[str]:
+    """$ref / $dynamicRef values that point outside the schema document."""
+    found: list[str] = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k in ("$ref", "$dynamicRef") and isinstance(v, str) and not v.startswith("#"):
+                found.append(v)
+            else:
+                found += _external_refs(v)
+    elif isinstance(node, list):
+        for v in node:
+            found += _external_refs(v)
+    return found
+
+
 def _check_schema(schema: Any) -> str:
     if not isinstance(schema, dict):
         raise errors.Invalid("schema must be a JSON object")
+    if refs := _external_refs(schema):
+        raise errors.Invalid(f"only local $ref (\"#/...\") is allowed; found {refs[:3]}")
     try:
         Draft202012Validator.check_schema(schema)
     except SchemaError as e:
@@ -190,7 +207,10 @@ def _validator(name: str, version: int, schema_text: str) -> Draft202012Validato
 def validate(conn: sqlite3.Connection, name: str, body: Any) -> None:
     t = get(conn, name)
     v = _validator(name, t["version"], audit.canonical(t["schema"]))
-    errs = sorted(v.iter_errors(body), key=lambda e: list(e.path))
+    try:
+        errs = sorted(v.iter_errors(body), key=lambda e: list(e.path))
+    except Exception as e:  # e.g. a local $ref that does not resolve
+        raise errors.Invalid(f"type {name!r} cannot be applied: {type(e).__name__}: {e}") from e
     if errs:
         detail = "; ".join(f"{'/'.join(map(str, e.path)) or 'body'}: {e.message}" for e in errs[:5])
         raise errors.Invalid(f"invalid {name}: {detail}")
