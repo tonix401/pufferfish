@@ -1,0 +1,74 @@
+"""Smoke test of the installed CLI: TLS serve, auth, real MCP call, refusal, audit verify."""
+import asyncio, os, subprocess, time, ssl, sqlite3
+import urllib.error, urllib.request
+from pathlib import Path
+
+import httpx2
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+
+BIN = Path.home() / "git/pufferfish/.venv/bin/pufferfish"
+work = Path(os.environ.get("TMPDIR", "/tmp")) / "pfsmoke"
+work.mkdir(exist_ok=True)
+os.chdir(work)
+for f in work.glob("smoke.db*"):
+    f.unlink()
+
+subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-nodes", "-days", "1", "-subj", "/CN=localhost",
+                "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                "-keyout", "key.pem", "-out", "cert.pem"], check=True, capture_output=True)
+
+key = subprocess.run([BIN, "--db", "smoke.db", "agent", "add", "hermes"], check=True,
+                     capture_output=True, text=True).stdout.strip()
+
+r = subprocess.run([BIN, "--db", "smoke.db", "serve", "--host", "0.0.0.0"], capture_output=True, text=True)
+print("refusal:", r.returncode, r.stderr.strip().splitlines()[-1])
+
+srv = subprocess.Popen([BIN, "--db", "smoke.db", "serve", "--port", "18765",
+                        "--tls-cert", "cert.pem", "--tls-key", "key.pem"],
+                       stdout=open("server.log", "w"), stderr=subprocess.STDOUT, text=True)
+ctx = ssl.create_default_context(cafile="cert.pem")
+url = "https://127.0.0.1:18765/mcp"
+deadline = time.monotonic() + 10
+while True:
+    try:
+        urllib.request.urlopen(urllib.request.Request(url, method="POST", data=b"{}"), context=ctx, timeout=1)
+    except urllib.error.HTTPError as e:
+        print("no token over HTTPS ->", e.code, e.headers.get("WWW-Authenticate", "")[:60])
+        break
+    except Exception:
+        assert time.monotonic() < deadline, "server did not start"
+        time.sleep(0.2)
+
+try:
+    urllib.request.urlopen("http://127.0.0.1:18765/mcp", timeout=2)
+except Exception as e:
+    print("plain HTTP to TLS port ->", type(e).__name__)
+
+
+async def main():
+    http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {key}"}, verify=ssl.create_default_context(cafile="cert.pem"))
+    async with Client(streamable_http_client(url, http_client=http)) as c:
+        tools = await c.list_tools()
+        print("tools:", [t.name for t in tools.tools])
+        res = await c.call_tool("whoami", {})
+        print("whoami over HTTPS:", res.structured_content)
+
+try:
+    asyncio.run(main())
+finally:
+    t0 = time.monotonic()
+    srv.terminate()
+    try:
+        srv.wait(15)
+    except subprocess.TimeoutExpired:
+        srv.kill()
+        srv.wait()
+        print("server did NOT exit within 15s of SIGTERM (killed)")
+    print(f"server exit after: {time.monotonic() - t0:.2f}s, rc={srv.returncode}")
+    print("server log tail:", *Path("server.log").read_text().strip().splitlines()[-8:], sep="\n  ")
+
+print(subprocess.run([BIN, "--db", "smoke.db", "audit", "verify"], capture_output=True, text=True).stdout.strip())
+for row in sqlite3.connect("smoke.db").execute("SELECT seq, agent, action, target FROM events"):
+    print("event:", row)

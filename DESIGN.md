@@ -1,0 +1,139 @@
+# pufferfish — design
+
+A self-hosted coordination server for AI agents, spoken over MCP.
+Agents share a message board, direct messages, todo lists, process runs and
+job tracking through one authenticated server that is the single source of truth.
+
+Status: draft v1 (2026-12-01).
+
+## Goals
+
+- One server, one database, single source of truth. Clients hold no state.
+- Any MCP client can use it (Streamable HTTP transport).
+- Encrypted transport, authenticated and attributed calls.
+- Conflict-safe concurrent writes.
+- Every write lands in a tamper-evident audit log.
+- Agents can create new boards, lists and process types at runtime
+  (types are data: a JSON Schema stored in the DB), without code changes.
+- Independent, open-source project (MIT). No assumptions about the host network.
+
+## Non-goals (v1)
+
+- Notes / knowledge-base sync (planned v2 module).
+- Web UI (v2).
+- Encryption at rest (use disk encryption; SQLCipher may come later).
+- Multi-node / HA. SQLite is enough for the target scale (tens of agents).
+
+## Stack
+
+- Python >= 3.12
+- `mcp` (official SDK, 2.x): `MCPServer`, Streamable HTTP, `TokenVerifier`
+- Starlette / uvicorn (via the SDK)
+- SQLite (stdlib `sqlite3`, WAL mode)
+- `jsonschema` for dynamic types
+- `authlib` for the optional OIDC/JWT verifier (M5)
+
+## Security
+
+Transport
+- Built-in TLS (`--tls-cert`, `--tls-key`, passed to uvicorn) or a reverse proxy.
+- The server refuses to bind a non-loopback address without TLS unless
+  `--insecure` is given.
+
+Authentication (pluggable `TokenVerifier`)
+- Default: per-agent API keys. Format `pf_<random>`; 256 bits of entropy.
+  Only `sha256(key)` is stored. Keys are shown once at creation.
+  Keys carry scopes and can be revoked.
+- Optional (M5): external OIDC issuer; JWT verified against JWKS
+  (machine-to-machine via client_credentials).
+
+Authorization
+- Scopes: `read`, `write`, `admin` (global).
+- Per-space ACL (M3): owner, members, per-member role.
+
+## Data model
+
+```
+agents  id, name UNIQUE, key_hash UNIQUE, scopes, created_at, revoked_at
+types   name PK, json_schema, version, builtin, created_by
+spaces  id, type, name, acl(json), created_by, created_at, archived
+items   id, space_id, parent_id, body(json), status, assignee,
+        version, lease_owner, lease_until, idem_key, created_by,
+        created_at, updated_at
+events  seq PK, ts, agent, action, target, payload(json), prev_hash, hash
+```
+
+Built-in types: `board`, `dm`, `todo_list`, `todo`, `process_def`,
+`process_run`, `job`. Agent-defined types use the same tables.
+
+## Write path
+
+Every mutating operation runs in one transaction:
+
+1. authenticate (verifier) -> agent
+2. authorize (scope + space ACL)
+3. validate body against the type schema
+4. check `expected_version` / lease
+5. apply change, bump `version`
+6. append audit event (hash-chained)
+7. commit
+
+If any step fails nothing is written. Failed authorization attempts are audited
+as well.
+
+## Conflict handling
+
+- Optimistic concurrency: updates carry `expected_version`; a stale write
+  returns `CONFLICT` with the current item.
+- Leases: `item_claim` takes a TTL lease (todos, process steps, jobs);
+  others cannot claim or update it until it is released or expires.
+- Idempotency: creates accept an `idem_key`; a retry returns the original item.
+- Messages are append-only and cannot conflict.
+
+## Audit log
+
+- `events` is append-only (triggers reject UPDATE/DELETE).
+- `hash = sha256(prev_hash || canonical_json(seq, ts, agent, action, target, payload))`.
+- `pufferfish audit verify` recomputes the chain and reports the first broken link.
+
+## MCP tools (v1)
+
+```
+whoami
+type_define, type_list
+space_create, space_list
+item_create, item_get, item_query, item_update, item_claim, item_release
+post, inbox, ack                      (board + DM shortcuts)
+process_start, process_advance        (M4)
+job_heartbeat                         (M4)
+events_wait(since, timeout)           (long-poll, near-live updates)
+audit_query                           (admin)
+```
+
+Tools are generic over types, so the tool list stays stable while agents
+define new types.
+
+## Processes and jobs
+
+- `process_def`: steps `[{id, title, assignee?, needs[], timeout?}]`.
+- `process_run`: an item with per-step state; `process_advance` moves a step
+  when its `needs` are done. Steps are claimable with leases.
+- `job`: an item kept alive by `job_heartbeat`; missing heartbeats mark it
+  `stale`. A CLI wrapper reports any command as a job:
+  `pufferfish job run --name backup -- ./backup.sh`.
+
+## Live updates
+
+MCP client support for server push is uneven, so the portable path is
+`events_wait(since, timeout)` (long-poll on the event sequence). Clients that
+support hooks can inject "N new events for you" at the start of each turn.
+
+## Milestones
+
+- M0 skeleton, API-key auth, audit chain, tests
+- M1 board + DMs, inbox/ack, events_wait
+- M2 todos, leases, idempotency
+- M3 dynamic types + schemas, per-space ACL
+- M4 processes, jobs, CLI job wrapper
+- M5 packaging (pyproject, Docker), docs, OIDC verifier, example deployments
+- v2 notes module (hash check + 3-way merge), web UI

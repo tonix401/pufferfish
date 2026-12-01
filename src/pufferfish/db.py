@@ -1,0 +1,112 @@
+"""SQLite connection, schema migrations and transactions."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Callable, Iterator, TypeVar
+
+T = TypeVar("T")
+
+# Each entry migrates user_version N -> N+1. Append only; never edit a released entry.
+MIGRATIONS: list[str] = [
+    """
+    CREATE TABLE agents (
+        id          INTEGER PRIMARY KEY,
+        name        TEXT NOT NULL UNIQUE,
+        key_hash    TEXT NOT NULL UNIQUE,
+        scopes      TEXT NOT NULL,             -- space-separated
+        created_at  TEXT NOT NULL,
+        revoked_at  TEXT
+    );
+
+    CREATE TABLE events (
+        seq        INTEGER PRIMARY KEY,
+        ts         TEXT NOT NULL,
+        agent      TEXT NOT NULL,
+        action     TEXT NOT NULL,
+        target     TEXT NOT NULL,
+        payload    TEXT NOT NULL,              -- canonical JSON
+        prev_hash  TEXT NOT NULL,
+        hash       TEXT NOT NULL
+    );
+
+    CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+    BEGIN SELECT RAISE(ABORT, 'events table is append-only'); END;
+
+    CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+    BEGIN SELECT RAISE(ABORT, 'events table is append-only'); END;
+    """,
+]
+
+
+def connect(path: str | Path) -> sqlite3.Connection:
+    """Open the database, enable WAL and apply pending migrations."""
+    conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    _migrate(conn)
+    return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    current = conn.execute("PRAGMA user_version").fetchone()[0]
+    for version, script in enumerate(MIGRATIONS[current:], start=current + 1):
+        with tx(conn):
+            for stmt in _split(script):
+                conn.execute(stmt)
+            conn.execute(f"PRAGMA user_version = {version}")
+
+
+def _split(script: str) -> list[str]:
+    """Split a migration script into statements, keeping trigger bodies intact."""
+    stmts, buf = [], ""
+    for line in script.splitlines(keepends=True):
+        buf += line
+        if sqlite3.complete_statement(buf):
+            stmts.append(buf.strip())
+            buf = ""
+    if buf.strip():
+        raise ValueError(f"incomplete SQL statement in migration: {buf!r}")
+    return stmts
+
+
+class Store:
+    """One connection shared by the server, serialised by a lock and used off the event loop.
+
+    SQLite allows one writer at a time anyway; a single connection keeps transactions simple.
+    """
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.conn = connect(self.path)
+        self._lock = threading.Lock()
+
+    def _locked(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+        with self._lock:
+            return fn(self.conn, *args, **kwargs)
+
+    async def run(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+        """Run fn(conn, *args, **kwargs) in a worker thread."""
+        return await asyncio.to_thread(self._locked, fn, *args, **kwargs)
+
+    def close(self) -> None:
+        self.conn.close()
+
+
+@contextmanager
+def tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Write transaction. BEGIN IMMEDIATE serialises writers, so the audit chain stays linear."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
