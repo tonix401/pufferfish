@@ -7,7 +7,8 @@ single source of truth.
 
 Status: early development. Boards, DMs, inbox, live updates (M1), todo
 lists with versioned updates and leases (M2), agent-defined item types and
-private spaces with roles (M3) work. Processes and jobs are next; see DESIGN.md.
+private spaces with roles (M3), processes with step dependencies and jobs
+with heartbeats (M4) work. See DESIGN.md.
 
 ## Quick start
 
@@ -40,7 +41,21 @@ Connect any MCP client that supports Streamable HTTP with the header
 | `item_create`, `item_get`, `item_query` | todos: create, fetch, list (`claimable=true` for free work) |
 | `item_update` | change an item; needs `expected_version`, body is a merge patch |
 | `item_claim`, `item_release` | lease an item while you work on it; release as done or back to open |
+| `process_start`, `process_status`, `process_advance`, `process_cancel` | runs of a process with step dependencies |
+| `job_start`, `job_heartbeat`, `job_finish` | jobs kept alive by heartbeats; stale ones are flagged |
 | `events_wait` | long-poll for new activity with a cursor |
+
+## Report any command as a job
+
+```sh
+pufferfish agent add cron                     # once; keep the key in a secret store
+export PUFFERFISH_KEY=...                     # never passed as an argument
+pufferfish job run --url https://hub:8765/mcp --space '#jobs' --name backup -- restic backup /srv
+```
+
+The command's output is passed through and its exit code returned; the job
+records exit code, duration and the output tail. The command runs even if the
+server is down.
 
 ## Admin
 

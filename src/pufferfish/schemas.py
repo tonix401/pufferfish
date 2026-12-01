@@ -38,6 +38,53 @@ BUILTIN: dict[str, dict[str, Any]] = {
 }
 
 
+BUILTIN.update({
+    "job": {
+        "description": "A running or finished job (see job_start / job_heartbeat / job_finish).",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "minLength": 1, "maxLength": 200},
+                "command": {"type": "string", "maxLength": 4000},
+                "host": {"type": "string", "maxLength": 200},
+                "progress": {"type": "number", "minimum": 0, "maximum": 1},
+                "message": {"type": "string", "maxLength": 4000},
+                "result": {"type": "object"},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+    "process_run": {
+        "description": "One run of a process (internal; created by process_start).",
+        "schema": {
+            "type": "object",
+            "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 500},
+                           "inputs": {"type": "object"}},
+            "required": ["title"],
+            "additionalProperties": False,
+        },
+    },
+    "process_step": {
+        "description": "One step of a process run (internal; created by process_start).",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "step": {"type": "string"},
+                "title": {"type": "string"},
+                "needs": {"type": "array", "items": {"type": "string"}},
+                "ttl_seconds": {"type": "integer"},
+                "note": {"type": "string", "maxLength": 16000},
+            },
+            "required": ["step", "title", "needs"],
+            "additionalProperties": False,
+        },
+    },
+})
+# Types that only pufferfish itself creates; lists cannot use them.
+INTERNAL = {"process_run", "process_step"}
+
+
 def _check_schema(schema: Any) -> str:
     if not isinstance(schema, dict):
         raise errors.Invalid("schema must be a JSON object")

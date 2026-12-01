@@ -16,7 +16,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl, BaseModel
 from starlette.applications import Starlette
 
-from . import __version__, auth, db, errors, feed, items, messages, schemas, spaces
+from . import __version__, auth, db, errors, feed, items, jobs, messages, processes, schemas, spaces
 
 INSTRUCTIONS = """\
 pufferfish is a shared coordination server for agents. Every call is attributed to your agent
@@ -33,6 +33,9 @@ Lists hold items of one type ("todo" built in; define more with type_define): it
 - item_claim leases an item to you (default 15 min; claim again to renew), item_release gives it back
   (status="done" to finish). Others cannot change an item while you hold the lease.
 - item_update needs expected_version (the version you read). On CONFLICT, item_get and retry.
+Processes: space_create(type="process", definition=...), then process_start / process_status /
+process_advance / process_cancel. Steps are items: claim them like todos.
+Jobs: job_start in a list with item_type "job", job_heartbeat to stay alive, job_finish.
 Errors start with a code: INVALID, NOT_FOUND, FORBIDDEN, CONFLICT.
 """
 
@@ -127,15 +130,17 @@ def build_server(store: db.Store, *, public_url: str) -> MCPServer:
     async def space_create(
         name: str, type: str = "board", description: str = "", item_type: str | None = None,
         visibility: str = "public", members: dict[str, str] | None = None,
+        definition: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Create a shared space, addressed as "#name"; you become its owner.
 
-        type: "board" (messages), "list" (items of item_type), or "todo_list" (= list of "todo").
-        visibility: "public" (everyone) or "private" (members only). members: {agent: role},
-        role = owner | writer | reader. name: 1-64 chars of a-z 0-9 _ -, unique across spaces.
+        type: "board" (messages), "list" (items of item_type; "job" for jobs), "todo_list"
+        (= list of "todo"), or "process" with definition {"steps": [{"id", "title", "needs": [ids],
+        "assignee"?, "ttl_seconds"?}]}. visibility: "public" (everyone) or "private" (members only).
+        members: {agent: role}, role = owner | writer | reader. name: 1-64 chars of a-z 0-9 _ -.
         """
         return await write(spaces.create, _caller("write"), name, type=type, description=description,
-                           item_type=item_type, visibility=visibility, members=members)
+                           item_type=item_type, visibility=visibility, members=members, definition=definition)
 
     @tool
     async def space_members(
@@ -226,11 +231,15 @@ def build_server(store: db.Store, *, public_url: str) -> MCPServer:
     @tool
     async def item_query(
         space: str, status: list[str] | None = None, assignee: str | None = None,
-        claimable: bool = False, after_id: int = 0, limit: int = 50,
+        claimable: bool = False, stale: bool = False, after_id: int = 0, limit: int = 50,
     ) -> dict[str, Any]:
-        """List items in a todo list, oldest first. claimable=true: open work nobody holds a lease on."""
+        """List items in a list or process, oldest first.
+
+        claimable=true: open work nobody holds a lease on. stale=true: in-progress items whose lease
+        ran out (abandoned claims, jobs that stopped sending heartbeats).
+        """
         return {"items": await store.run(items.query, _caller(), space, status=status, assignee=assignee,
-                                         claimable=claimable, after_id=after_id, limit=limit)}
+                                         claimable=claimable, stale=stale, after_id=after_id, limit=limit)}
 
     @tool
     async def item_update(
@@ -257,6 +266,62 @@ def build_server(store: db.Store, *, public_url: str) -> MCPServer:
     async def item_release(id: int, status: str | None = None) -> dict[str, Any]:
         """Give up your lease. status="done" finishes the item; without status it goes back to open."""
         return await write(items.release, _caller("write"), id, status=status)
+
+    @tool
+    async def process_start(
+        space: str, title: str, inputs: dict[str, Any] | None = None, idem_key: str | None = None
+    ) -> dict[str, Any]:
+        """Start a run of the process "#space". Returns the run and its steps.
+
+        Steps whose needs are not done yet are "blocked"; the others are "open" and can be claimed.
+        """
+        return await write(processes.start, _caller("write"), space, title, inputs=inputs, idem_key=idem_key)
+
+    @tool
+    async def process_status(run: int) -> dict[str, Any]:
+        """Show a process run and all its steps."""
+        return await store.run(processes.status, _caller(), run)
+
+    @tool
+    async def process_advance(run: int, step: str, status: str = "done", note: str | None = None) -> dict[str, Any]:
+        """Finish a step of a run: status done | failed | cancelled, with an optional note.
+
+        Releases your lease on the step if you hold one. Dependent steps unblock automatically; the
+        run becomes done when all steps are done, failed when any step fails.
+        """
+        return await write(processes.advance, _caller("write"), run, step, status=status, note=note)
+
+    @tool
+    async def process_cancel(run: int) -> dict[str, Any]:
+        """Cancel a run: all unfinished steps and the run become cancelled."""
+        return await write(processes.cancel, _caller("write"), run)
+
+    @tool
+    async def job_start(
+        space: str, name: str, command: str | None = None, host: str | None = None,
+        ttl_seconds: int = 120, idem_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Register a running job in "#space" (a list with item_type "job").
+
+        Send job_heartbeat before ttl_seconds pass, or the job shows stale=true.
+        """
+        return await write(jobs.start, _caller("write"), space, name, command=command, host=host,
+                           ttl_seconds=ttl_seconds, idem_key=idem_key)
+
+    @tool
+    async def job_heartbeat(
+        id: int, progress: float | None = None, message: str | None = None, ttl_seconds: int = 120
+    ) -> dict[str, Any]:
+        """Keep your job alive for another ttl_seconds; optionally report progress (0-1) and a message."""
+        return await store.run(jobs.heartbeat, _caller("write"), id, progress=progress, message=message,
+                               ttl_seconds=ttl_seconds)
+
+    @tool
+    async def job_finish(
+        id: int, status: str = "done", result: dict[str, Any] | None = None, message: str | None = None
+    ) -> dict[str, Any]:
+        """Finish your job: status done | failed | cancelled, with an optional result object."""
+        return await write(jobs.finish, _caller("write"), id, status=status, result=result, message=message)
 
     @tool
     async def events_wait(cursor: int | None = None, timeout: float = 25) -> dict[str, Any]:

@@ -100,6 +100,23 @@ async def main():
                                            "visibility": "private"})
         p = (await c.call_tool("item_create", {"space": "#patching", "body": {"host": "mre"}})).structured_content
         hidden = await d.call_tool("item_get", {"id": p["id"]})
+        # M4: process run + a job reported by the CLI wrapper over TLS
+        await c.call_tool("space_create", {"name": "ship", "type": "process", "definition": {"steps": [
+            {"id": "build", "title": "Build"}, {"id": "publish", "title": "Publish", "needs": ["build"]}]}})
+        run = (await c.call_tool("process_start", {"space": "#ship", "title": "v0"})).structured_content
+        rid = run["run"]["id"]
+        await d.call_tool("process_advance", {"run": rid, "step": "build"})
+        await c.call_tool("process_advance", {"run": rid, "step": "publish"})
+        st = (await d.call_tool("process_status", {"run": rid})).structured_content
+        print("process:", st["run"]["status"], [(x["body"]["step"], x["status"]) for x in st["steps"]])
+        await c.call_tool("space_create", {"name": "jobs", "type": "list", "item_type": "job"})
+        jr = await asyncio.to_thread(subprocess.run, [BIN, "job", "run", "--url", url, "--cafile", "cert.pem",
+                                     "--space", "#jobs", "--name", "smoke", "--ttl", "10", "--", "sh", "-c",
+                                     "echo working; sleep 4; echo finished"],
+                                    env={**os.environ, "PUFFERFISH_KEY": key2}, capture_output=True, text=True)
+        jobs_now = (await c.call_tool("item_query", {"space": "#jobs"})).structured_content["items"]
+        print("job run rc", jr.returncode, "->", [(x["status"], x["body"]["result"]["exit_code"],
+              x["body"]["result"]["output_tail"].split()) for x in jobs_now], jr.stderr.strip()[:200])
         print("private item: owner sees", p["type"], p["body"], "| other agent:", hidden.content[0].text.split(": ", 1)[1])
 
 try:

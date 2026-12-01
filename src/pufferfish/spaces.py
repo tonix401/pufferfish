@@ -8,7 +8,7 @@ from typing import Any
 from . import audit, db, errors, schemas
 from .auth import NAME_RE, Agent
 
-SHARED_TYPES = ("board", "list")
+SHARED_TYPES = ("board", "list", "process")
 ALIASES = {"todo_list": ("list", "todo")}  # type -> (type, item_type)
 
 # Rows visible to :me. Expects the spaces table aliased as s.
@@ -47,6 +47,7 @@ def _check_roles(conn: sqlite3.Connection, members: dict[str, str]) -> None:
 def create(
     conn: sqlite3.Connection, agent: Agent, name: str, *, type: str = "board", description: str = "",
     item_type: str | None = None, visibility: str = "public", members: dict[str, str] | None = None,
+    definition: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create a shared space; the creator becomes its owner.
 
@@ -61,6 +62,10 @@ def create(
         raise errors.Invalid("a list needs an item_type (e.g. \"todo\", or one made with type_define)")
     if type != "list" and item_type:
         raise errors.Invalid("item_type only applies to lists")
+    if (type == "process") != (definition is not None):
+        raise errors.Invalid("a process space needs a definition, and only process spaces take one")
+    if item_type in schemas.INTERNAL:
+        raise errors.Invalid(f"{item_type!r} is internal; use a process space")
     if visibility not in VISIBILITY:
         raise errors.Invalid(f"unknown visibility {visibility!r}; valid: {', '.join(VISIBILITY)}")
     check_name(name)
@@ -69,13 +74,18 @@ def create(
         if item_type and not schemas.exists(conn, item_type):
             raise errors.NotFound(f"no item type {item_type!r}")
         _check_roles(conn, members)
+        config = None
+        if definition is not None:
+            from . import processes  # processes builds on spaces
+
+            config = audit.canonical(processes.check_definition(conn, definition))
         existing = conn.execute("SELECT type FROM spaces WHERE type != 'dm' AND name = ?", (name,)).fetchone()
         if existing:
             raise errors.Conflict(f"#{name} exists")
         cur = conn.execute(
-            "INSERT INTO spaces (type, name, description, visibility, item_type, created_by, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (type, name, description, VISIBILITY[visibility], item_type, agent.name, audit.now()),
+            "INSERT INTO spaces (type, name, description, visibility, item_type, config, created_by, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (type, name, description, VISIBILITY[visibility], item_type, config, agent.name, audit.now()),
         )
         sid = cur.lastrowid
         conn.executemany("INSERT INTO members (space_id, agent, role) VALUES (?, ?, ?)",

@@ -67,6 +67,23 @@ def _agent(args: argparse.Namespace) -> int:
     return 0
 
 
+def _job(args: argparse.Namespace) -> int:
+    import asyncio
+
+    from . import jobclient
+
+    key = os.environ.get("PUFFERFISH_KEY")
+    if not key:
+        print("error: set PUFFERFISH_KEY to the agent's API key (it is never accepted as an argument)",
+              file=sys.stderr)
+        return 2
+    cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
+    if not cmd:
+        print("error: no command given (pufferfish job run ... -- COMMAND ARGS)", file=sys.stderr)
+        return 2
+    return asyncio.run(jobclient.run(args.url, key, args.space, args.name, cmd, ttl=args.ttl, cafile=args.cafile))
+
+
 def _audit(args: argparse.Namespace) -> int:
     conn = db.connect(args.db)
     try:
@@ -106,6 +123,18 @@ def parser() -> argparse.ArgumentParser:
     asub.add_parser("revoke").add_argument("name")
     asub.add_parser("list")
     a.set_defaults(fn=_agent)
+
+    j = sub.add_parser("job", help="report commands as jobs to a pufferfish server")
+    jsub = j.add_subparsers(dest="job_cmd", required=True)
+    jr = jsub.add_parser("run", help="run COMMAND and report it as a job (key from $PUFFERFISH_KEY)")
+    jr.add_argument("--url", default=os.environ.get("PUFFERFISH_URL", "http://127.0.0.1:8765/mcp"),
+                    help="server MCP endpoint (env PUFFERFISH_URL)")
+    jr.add_argument("--space", required=True, help='a list with item_type "job", e.g. "#jobs"')
+    jr.add_argument("--name", required=True, help="job name")
+    jr.add_argument("--ttl", type=int, default=120, help="heartbeat window in seconds (10-86400)")
+    jr.add_argument("--cafile", help="CA bundle for a self-signed server certificate")
+    jr.add_argument("cmd", nargs=argparse.REMAINDER, help="-- COMMAND [ARGS...]")
+    j.set_defaults(fn=_job)
 
     au = sub.add_parser("audit", help="audit log tools")
     ausub = au.add_subparsers(dest="audit_cmd", required=True)

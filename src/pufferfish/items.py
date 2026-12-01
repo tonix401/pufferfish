@@ -14,7 +14,8 @@ from typing import Any
 from . import audit, db, errors, schemas, spaces
 from .auth import Agent
 
-STATUSES = ("open", "in_progress", "done", "cancelled")
+STATUSES = ("open", "in_progress", "done", "cancelled", "blocked", "failed")
+FINISHED = ("done", "cancelled", "failed")
 OPEN_STATUSES = ("open", "in_progress")
 
 def utcnow() -> datetime:
@@ -40,16 +41,25 @@ def _active_lease(row: sqlite3.Row) -> dict[str, str] | None:
     return None
 
 
+def _item_type(row: sqlite3.Row) -> str:
+    if row["s_type"] == "process":
+        return "process_step" if row["parent_id"] else "process_run"
+    return row["s_item_type"]
+
+
 def as_item(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
         "space": "#" + row["s_name"],
-        "type": row["s_item_type"],
+        "type": _item_type(row),
+        "parent": row["parent_id"],
         "body": json.loads(row["body"]),
         "status": row["status"],
         "assignee": row["assignee"],
         "version": row["version"],
         "lease": _active_lease(row),
+        # claimed, then abandoned: the lease ran out while the item was in progress
+        "stale": row["status"] == "in_progress" and bool(row["lease_owner"]) and _active_lease(row) is None,
         "created_by": row["created_by"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -68,16 +78,48 @@ def _load(conn: sqlite3.Connection, agent: Agent, item_id: int) -> sqlite3.Row:
     ).fetchone()
     if row is None:
         raise errors.NotFound(f"no item {item_id}")
-    if row["s_type"] != "list":
+    if row["s_type"] not in ("list", "process"):
         raise errors.Invalid(f"item {item_id} is a message; use read")
     return row
 
 
 def _space_for_items(conn: sqlite3.Connection, agent: Agent, space: str) -> sqlite3.Row:
     row = spaces.find_shared(conn, agent, space)
-    if row["type"] != "list":
+    if row["type"] not in ("list", "process"):
         raise errors.Invalid(f"{space} is a {row['type']}; items live in lists")
     return row
+
+
+def insert(
+    conn: sqlite3.Connection, agent: Agent, srow: sqlite3.Row, item_type: str, body: dict[str, Any], *,
+    status: str = "open", assignee: str | None = None, idem_key: str | None = None,
+    parent_id: int | None = None, action: str = "item.create", lease_until: str | None = None,
+) -> int:
+    """Validate and insert one item inside the caller's transaction. Returns its id.
+
+    lease_until: start with a lease held by the creator (jobs).
+    """
+    schemas.validate(conn, item_type, body)
+    _check_status(status)
+    _check_assignee(conn, assignee)
+    ts = audit.now()
+    cur = conn.execute(
+        "INSERT INTO items (space_id, parent_id, body, status, assignee, idem_key, lease_owner, lease_until,"
+        " created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (srow["id"], parent_id, audit.canonical(body), status, assignee, idem_key,
+         agent.name if lease_until else None, lease_until, agent.name, ts, ts),
+    )
+    iid = cur.lastrowid
+    assert iid is not None
+    audit.record(conn, agent=agent.name, action=action, target=f"space:{srow['id']}",
+                 payload={"item": iid, "version": 1})
+    return iid
+
+
+def find_idem(conn: sqlite3.Connection, agent: Agent, idem_key: str | None) -> sqlite3.Row | None:
+    if idem_key is None:
+        return None
+    return conn.execute(f"{_SELECT} WHERE i.created_by = ? AND i.idem_key = ?", (agent.name, idem_key)).fetchone()
 
 
 def create(
@@ -85,29 +127,15 @@ def create(
     status: str = "open", assignee: str | None = None, idem_key: str | None = None,
 ) -> dict[str, Any]:
     with db.tx(conn):
-        if idem_key is not None:
-            prev = conn.execute(
-                f"{_SELECT} WHERE i.created_by = ? AND i.idem_key = ?", (agent.name, idem_key)
-            ).fetchone()
-            if prev is not None:
-                if json.loads(prev["body"]) != body:
-                    raise errors.Conflict(f"idem_key {idem_key!r} was already used for a different item")
-                return as_item(prev)
+        if (prev := find_idem(conn, agent, idem_key)) is not None:
+            if json.loads(prev["body"]) != body:
+                raise errors.Conflict(f"idem_key {idem_key!r} was already used for a different item")
+            return as_item(prev)
         srow = _space_for_items(conn, agent, space)
+        if srow["type"] == "process":
+            raise errors.Invalid(f"{space} is a process; start runs with process_start")
         spaces.require_write(conn, agent, srow["id"], space)
-        schemas.validate(conn, srow["item_type"], body)
-        _check_status(status)
-        _check_assignee(conn, assignee)
-        ts = audit.now()
-        cur = conn.execute(
-            "INSERT INTO items (space_id, body, status, assignee, idem_key, created_by, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (srow["id"], audit.canonical(body), status, assignee, idem_key, agent.name, ts, ts),
-        )
-        iid = cur.lastrowid
-        assert iid is not None
-        audit.record(conn, agent=agent.name, action="item.create", target=f"space:{srow['id']}",
-                     payload={"item": iid, "version": 1})
+        iid = insert(conn, agent, srow, srow["item_type"], body, status=status, assignee=assignee, idem_key=idem_key)
         return as_item(_load(conn, agent, iid))
 
 
@@ -117,15 +145,19 @@ def get(conn: sqlite3.Connection, agent: Agent, item_id: int) -> dict[str, Any]:
 
 def query(
     conn: sqlite3.Connection, agent: Agent, space: str, *,
-    status: list[str] | None = None, assignee: str | None = None, claimable: bool = False,
+    status: list[str] | None = None, assignee: str | None = None, claimable: bool = False, stale: bool = False,
     after_id: int = 0, limit: int = 50,
 ) -> list[dict[str, Any]]:
-    """List items in a space. claimable: open/in_progress items without an active lease."""
+    """List items in a space. claimable: open/in_progress items without an active lease.
+    stale: in_progress items whose lease ran out (abandoned work, dead jobs)."""
     srow = _space_for_items(conn, agent, space)
     where, params = ["i.space_id = ?", "i.id > ?"], [srow["id"], after_id]
     if claimable:
         # lease_until is stored in one fixed ISO format, so string comparison orders correctly.
         where.append("i.status IN ('open', 'in_progress') AND (i.lease_until IS NULL OR i.lease_until <= ?)")
+        params.append(utcnow().isoformat(timespec="microseconds"))
+    if stale:
+        where.append("i.status = 'in_progress' AND i.lease_owner IS NOT NULL AND i.lease_until <= ?")
         params.append(utcnow().isoformat(timespec="microseconds"))
     if status:
         for s in status:
@@ -167,10 +199,32 @@ def _guard(row: sqlite3.Row, agent: Agent, expected_version: int | None, conn: s
         raise errors.Conflict(f"item {row['id']} is leased by {lease['owner']} until {lease['until']}")
 
 
+STEP_FIXED = ("step", "title", "needs", "ttl_seconds")
+
+
+def _process_guard(row: sqlite3.Row, *, status: str | None = None, body: dict[str, Any] | None = None) -> None:
+    """Rules for process items when agents change them (the engine itself bypasses these)."""
+    if row["s_type"] != "process":
+        return
+    if not row["parent_id"]:
+        raise errors.Invalid(f"item {row['id']} is a process run, managed by pufferfish; use process_cancel")
+    if status == "blocked":
+        raise errors.Invalid("steps become blocked/unblocked automatically from their needs")
+    if status is not None and row["status"] == "blocked":
+        needs = json.loads(row["body"])["needs"]
+        raise errors.Invalid(f"step is blocked until {needs} are done")
+    if body and any(k in body for k in STEP_FIXED):
+        raise errors.Invalid(f"step fields {', '.join(STEP_FIXED)} come from the process definition")
+
+
 def _commit(
-    conn: sqlite3.Connection, agent: Agent, row: sqlite3.Row, action: str, fields: dict[str, Any]
+    conn: sqlite3.Connection, agent: Agent, row: sqlite3.Row, action: str, fields: dict[str, Any],
+    *, cascade: bool = True,
 ) -> dict[str, Any]:
-    """Write fields, bump version, audit. Runs inside the caller's transaction."""
+    """Write fields, bump version, audit. Runs inside the caller's transaction.
+
+    For process steps, cascade lets the engine react (unblock steps, derive the run status).
+    """
     version = row["version"] + 1
     sets = ", ".join(f"{k} = ?" for k in fields)
     cur = conn.execute(
@@ -182,6 +236,10 @@ def _commit(
     changes = sorted(k if k != "lease_owner" else "lease" for k in fields if k != "lease_until")
     audit.record(conn, agent=agent.name, action=action, target=f"space:{row['space_id']}",
                  payload={"item": row["id"], "version": version, "changes": changes})
+    if cascade and row["s_type"] == "process" and row["parent_id"]:
+        from . import processes  # processes builds on items
+
+        processes.recompute(conn, agent, row["parent_id"])
     return as_item(_load(conn, agent, row["id"]))
 
 
@@ -193,10 +251,11 @@ def update(
     with db.tx(conn):
         row = _load(conn, agent, item_id)
         _guard(row, agent, expected_version, conn)
+        _process_guard(row, status=status, body=body)
         fields: dict[str, Any] = {}
         if body is not None:
             merged = _merge(json.loads(row["body"]), body)
-            schemas.validate(conn, row["s_item_type"], merged)
+            schemas.validate(conn, _item_type(row), merged)
             fields["body"] = audit.canonical(merged)
         if status is not None:
             _check_status(status)
@@ -222,6 +281,8 @@ def claim(
     with db.tx(conn):
         row = _load(conn, agent, item_id)
         _guard(row, agent, expected_version, conn)
+        if row["s_type"] == "process" and not row["parent_id"]:
+            _process_guard(row)
         if row["status"] not in OPEN_STATUSES:
             raise errors.Invalid(f"item {item_id} is {row['status']}; only open or in_progress items can be claimed")
         until = (utcnow() + timedelta(seconds=ttl_seconds)).isoformat(timespec="microseconds")
@@ -237,6 +298,7 @@ def release(
     with db.tx(conn):
         row = _load(conn, agent, item_id)
         spaces.require_write(conn, agent, row["space_id"], "#" + row["s_name"])
+        _process_guard(row, status=status)
         lease = _active_lease(row)
         if lease is None or lease["owner"] != agent.name:
             holder = f"held by {lease['owner']}" if lease else "not leased"

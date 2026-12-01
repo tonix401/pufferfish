@@ -107,6 +107,11 @@ MIGRATIONS: list[str] = [
     UPDATE spaces SET type = 'list', item_type = 'todo' WHERE type = 'todo_list';
     UPDATE members SET role = 'writer' WHERE role = 'member';
     """,
+    # 5: process spaces keep their definition here
+    """
+    ALTER TABLE spaces ADD COLUMN config TEXT;
+    CREATE INDEX items_parent ON items (parent_id) WHERE parent_id IS NOT NULL;
+    """,
 ]
 
 

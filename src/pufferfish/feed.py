@@ -9,7 +9,8 @@ from typing import Any
 from . import items, messages
 from .auth import Agent
 
-NOTIFY = ("message.post", "space.create", "item.create", "item.update", "item.claim", "item.release")
+NOTIFY = ("message.post", "space.create", "item.create", "item.update", "item.claim", "item.release", "process.start",
+          "job.start", "job.finish")  # heartbeats are deliberately not announced
 SCAN = 1000  # audit rows scanned per call
 
 
@@ -49,7 +50,7 @@ def since(conn: sqlite3.Connection, agent: Agent, cursor: int, *, limit: int = 1
                 "SELECT * FROM items WHERE id = ?", (json.loads(r["payload"])["item"],)
             ).fetchone()
             ev["message"] = messages.as_message(item, ev["channel"])
-        elif r["action"].startswith("item."):
+        elif r["action"].startswith(("item.", "process.", "job.")):
             payload = json.loads(r["payload"])
             row = conn.execute(f"{items._SELECT} WHERE i.id = ?", (payload["item"],)).fetchone()
             ev["item"] = items.as_item(row)  # current state; payload["version"] is the version this event made
