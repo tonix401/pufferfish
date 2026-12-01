@@ -22,3 +22,11 @@ class Forbidden(PufferError):
 
 class Conflict(PufferError):
     code = "CONFLICT"
+
+
+class ScopeDenied(Forbidden):
+    """The caller's key lacks a scope. Carries who and what, so the server can audit it."""
+
+    def __init__(self, agent: str, scope: str, have: list[str]):
+        super().__init__(f"this call needs the '{scope}' scope; you have: {', '.join(have)}")
+        self.agent, self.scope = agent, scope

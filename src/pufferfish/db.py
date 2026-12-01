@@ -87,6 +87,10 @@ MIGRATIONS: list[str] = [
         PRIMARY KEY (agent, item_id)
     );
     """,
+    # 3: boards, todo lists, ... share one "#name" namespace
+    """
+    CREATE UNIQUE INDEX spaces_shared_name ON spaces (name) WHERE type != 'dm';
+    """,
 ]
 
 

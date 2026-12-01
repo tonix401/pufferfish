@@ -122,3 +122,16 @@ async def test_concurrent_posters_keep_the_audit_chain_intact(hub, connect):
     n = hub["conn"].execute("SELECT count(*) FROM items").fetchone()[0]
     assert n == 100
     assert audit.verify(hub["conn"]) == (True, None)
+
+
+async def test_scope_denials_are_audited(hub, connect):
+    async with connect("viewer") as v:
+        r = await v.call_tool("space_create", {"name": "mine"})
+    assert r.is_error
+
+    row = hub["conn"].execute(
+        "SELECT agent, action, target, payload FROM events WHERE action = 'auth.denied'"
+    ).fetchone()
+    assert row is not None, "denied call was not audited"
+    assert (row["agent"], row["target"]) == ("viewer", "tool:space_create")
+    assert '"scope":"write"' in row["payload"]

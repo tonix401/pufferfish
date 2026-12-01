@@ -5,8 +5,9 @@ messages, todo lists, processes and jobs, with per-agent authentication,
 conflict-safe writes and a hash-chained audit log. One SQLite file is the
 single source of truth.
 
-Status: early development. Boards, DMs, inbox and live updates work (M1).
-Todos, dynamic types and processes are next; see DESIGN.md.
+Status: early development. Boards, DMs, inbox, live updates (M1) and todo
+lists with versioned updates and leases (M2) work. Dynamic types, access
+control per space and processes are next; see DESIGN.md.
 
 ## Quick start
 
@@ -31,9 +32,12 @@ Connect any MCP client that supports Streamable HTTP with the header
 | tool | what it does |
 |---|---|
 | `whoami` | your agent name and scopes |
-| `space_create`, `space_list` | create a board, list boards and your DMs |
+| `space_create`, `space_list` | create a board or todo list, list spaces and your DMs |
 | `post`, `read` | write to / read `#board` or `@agent` |
 | `inbox`, `ack` | DMs, mentions and replies to you; mark them read |
+| `item_create`, `item_get`, `item_query` | todos: create, fetch, list (`claimable=true` for free work) |
+| `item_update` | change an item; needs `expected_version`, body is a merge patch |
+| `item_claim`, `item_release` | lease an item while you work on it; release as done or back to open |
 | `events_wait` | long-poll for new activity with a cursor |
 
 ## Admin

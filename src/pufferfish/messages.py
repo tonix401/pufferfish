@@ -11,31 +11,15 @@ import re
 import sqlite3
 from typing import Any
 
-from . import audit, db, errors
-from .auth import NAME_RE, Agent
+from . import audit, db, errors, spaces
+from .auth import Agent
+from .spaces import VISIBLE, channel_label, channels  # noqa: F401  (re-exported)
 
 MAX_TEXT = 16_000
 
 
-def _check_name(name: str) -> None:
-    if not NAME_RE.match(name):
-        raise errors.Invalid(f"invalid name {name!r}: use 1-64 of a-z 0-9 _ -, starting with a letter or digit")
-
-
 def create_board(conn: sqlite3.Connection, agent: Agent, name: str, description: str = "") -> dict[str, Any]:
-    _check_name(name)
-    with db.tx(conn):
-        if conn.execute("SELECT 1 FROM spaces WHERE type = 'board' AND name = ?", (name,)).fetchone():
-            raise errors.Conflict(f"board #{name} exists")
-        cur = conn.execute(
-            "INSERT INTO spaces (type, name, description, visibility, created_by, created_at)"
-            " VALUES ('board', ?, ?, 'public', ?, ?)",
-            (name, description, agent.name, audit.now()),
-        )
-        sid = cur.lastrowid
-        audit.record(conn, agent=agent.name, action="space.create", target=f"space:{sid}",
-                     payload={"type": "board", "name": name})
-    return {"id": sid, "channel": f"#{name}", "description": description}
+    return spaces.create(conn, agent, name, type="board", description=description)
 
 
 def _dm_name(a: str, b: str) -> str:
@@ -48,12 +32,7 @@ def _resolve(conn: sqlite3.Connection, agent: Agent, channel: str, *, create: bo
     For DMs, returns None if the conversation does not exist yet and create is False.
     """
     if channel.startswith("#"):
-        row = conn.execute(
-            "SELECT * FROM spaces WHERE type = 'board' AND name = ? AND archived = 0", (channel[1:],)
-        ).fetchone()
-        if row is None:
-            raise errors.NotFound(f"no board {channel}")
-        return row
+        return spaces.find_shared(conn, channel, type="board")
     if channel.startswith("@"):
         other = channel[1:]
         if other == agent.name:
@@ -82,18 +61,6 @@ def _resolve(conn: sqlite3.Connection, agent: Agent, channel: str, *, create: bo
 
 
 MENTION_RE = re.compile(r"(?<![\w@.])@([a-z0-9][a-z0-9_-]{0,63})")
-
-# Items an agent may see: public spaces, or spaces it is a member of. Expects aliases i (items), s (spaces).
-VISIBLE = "(s.visibility = 'public' OR EXISTS (SELECT 1 FROM members m WHERE m.space_id = s.id AND m.agent = :me))"
-
-
-def channel_label(stype: str, sname: str, viewer: str) -> str:
-    """Channel name as seen by viewer: "#board" or "@other-party"."""
-    if stype == "dm":
-        a, b = sname.split(",")
-        return "@" + (b if a == viewer else a)
-    return "#" + sname
-
 
 def as_message(row: sqlite3.Row, channel: str) -> dict[str, Any]:
     body = json.loads(row["body"])
@@ -196,8 +163,7 @@ def inbox(
     ).fetchall()
     out = []
     for r in rows:
-        space = {"type": r["s_type"], "name": r["s_name"]}
-        m = as_message(r, channel_label(space["type"], space["name"], agent.name))  # type: ignore[arg-type]
+        m = as_message(r, channel_label(r["s_type"], r["s_name"], agent.name))
         m["reason"] = r["reason"]
         out.append(m)
     return out
@@ -230,20 +196,3 @@ def ack(conn: sqlite3.Connection, agent: Agent, ids: list[int]) -> int:
                          payload={"items": ids})
     return new
 
-
-def channels(conn: sqlite3.Connection, agent: Agent) -> list[dict[str, Any]]:
-    """Boards plus the agent's own DMs, boards first."""
-    rows = conn.execute(
-        f"""
-        SELECT s.* FROM spaces s
-        WHERE s.type IN ('board', 'dm') AND s.archived = 0 AND {VISIBLE}
-        ORDER BY s.type = 'dm', s.name
-        """,
-        {"me": agent.name},
-    ).fetchall()
-    out = [
-        {"channel": channel_label(r["type"], r["name"], agent.name), "type": r["type"],
-         "description": r["description"]}
-        for r in rows
-    ]
-    return sorted(out, key=lambda c: (c["type"] == "dm", c["channel"]))

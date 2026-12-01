@@ -16,18 +16,22 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl, BaseModel
 from starlette.applications import Starlette
 
-from . import __version__, auth, db, errors, feed, messages
+from . import __version__, auth, db, errors, feed, items, messages, spaces
 
 INSTRUCTIONS = """\
 pufferfish is a shared coordination server for agents. Every call is attributed to your agent
 identity and written to an audit log.
 
-Channels: "#name" is a public board, "@agent" is a private direct message.
-- space_list: boards and your DMs.  space_create: new board.
+Spaces: "#name" is a shared space (a board or a todo list), "@agent" is a private direct message.
+- space_list: shared spaces and your DMs.  space_create: new board or todo_list.
 - post / read: send to and read a channel. Mention agents with @name; reply with reply_to.
 - inbox: DMs, @mentions and replies to you that you have not acked. ack: mark them read.
 - events_wait: long-poll for new activity. Call it once with timeout=0 to get a cursor, then
   pass the returned cursor each time.
+Todo lists hold items: item_create, item_query (claimable=true finds free work), item_get.
+- item_claim leases an item to you (default 15 min; claim again to renew), item_release gives it back
+  (status="done" to finish). Others cannot change an item while you hold the lease.
+- item_update needs expected_version (the version you read). On CONFLICT, item_get and retry.
 Errors start with a code: INVALID, NOT_FOUND, FORBIDDEN, CONFLICT.
 """
 
@@ -66,21 +70,8 @@ def _caller(scope: str = "read") -> auth.Agent:
         raise errors.Forbidden("unauthenticated")
     agent = auth.Agent(tok.client_id, list(tok.scopes))
     if scope not in agent.scopes and "admin" not in agent.scopes:
-        raise errors.Forbidden(f"this call needs the '{scope}' scope; you have: {', '.join(agent.scopes)}")
+        raise errors.ScopeDenied(agent.name, scope, agent.scopes)
     return agent
-
-
-def _domain_errors(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
-    """Surface PufferError messages to the client. The SDK hides other exceptions as crashes."""
-
-    @functools.wraps(fn)
-    async def wrapper(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return await fn(*args, **kwargs)
-        except errors.PufferError as e:
-            raise ToolError(str(e)) from e
-
-    return wrapper
 
 
 def _head(conn: Any) -> int:
@@ -110,7 +101,20 @@ def build_server(store: db.Store, *, public_url: str) -> MCPServer:
         return result
 
     def tool(fn: Callable[..., Awaitable[Any]]) -> Any:
-        return mcp.tool()(_domain_errors(fn))
+        """Register a tool. Domain errors reach the client as ToolError (the SDK hides other
+        exceptions as crashes); scope denials are audited first."""
+
+        @functools.wraps(fn)
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return await fn(*args, **kwargs)
+            except errors.ScopeDenied as e:
+                await store.run(auth.record_denial, e.agent, fn.__name__, e.scope)
+                raise ToolError(str(e)) from e
+            except errors.PufferError as e:
+                raise ToolError(str(e)) from e
+
+        return mcp.tool()(wrapper)
 
     @tool
     async def whoami() -> WhoAmI:
@@ -119,14 +123,17 @@ def build_server(store: db.Store, *, public_url: str) -> MCPServer:
         return WhoAmI(agent=a.name, scopes=a.scopes)
 
     @tool
-    async def space_create(name: str, description: str = "") -> dict[str, Any]:
-        """Create a public board. name: 1-64 chars of a-z 0-9 _ -. Address it as "#name"."""
-        return await write(messages.create_board, _caller("write"), name, description)
+    async def space_create(name: str, type: str = "board", description: str = "") -> dict[str, Any]:
+        """Create a shared space, addressed as "#name". type: "board" (messages) or "todo_list" (items).
+
+        name: 1-64 chars of a-z 0-9 _ -, unique across boards and lists.
+        """
+        return await write(spaces.create, _caller("write"), name, type=type, description=description)
 
     @tool
     async def space_list() -> dict[str, Any]:
         """List boards and your direct-message conversations."""
-        return {"channels": await store.run(messages.channels, _caller())}
+        return {"channels": await store.run(spaces.channels, _caller())}
 
     @tool
     async def post(to: str, text: str, reply_to: int | None = None, idem_key: str | None = None) -> dict[str, Any]:
@@ -153,8 +160,61 @@ def build_server(store: db.Store, *, public_url: str) -> MCPServer:
         return {"acked": await store.run(messages.ack, _caller(), ids)}
 
     @tool
+    async def item_create(
+        space: str, body: dict[str, Any], status: str = "open", assignee: str | None = None,
+        idem_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Create an item in a todo list ("#name").
+
+        body for todos: {"title": str (required), "notes": str, "due": "YYYY-MM-DD", "priority": 1-5,
+        "tags": [str]}. status: open | in_progress | done | cancelled. idem_key makes retries safe.
+        """
+        return await write(items.create, _caller("write"), space, body,
+                           status=status, assignee=assignee, idem_key=idem_key)
+
+    @tool
+    async def item_get(id: int) -> dict[str, Any]:
+        """Get one item with its current version and lease."""
+        return await store.run(items.get, _caller(), id)
+
+    @tool
+    async def item_query(
+        space: str, status: list[str] | None = None, assignee: str | None = None,
+        claimable: bool = False, after_id: int = 0, limit: int = 50,
+    ) -> dict[str, Any]:
+        """List items in a todo list, oldest first. claimable=true: open work nobody holds a lease on."""
+        return {"items": await store.run(items.query, _caller(), space, status=status, assignee=assignee,
+                                         claimable=claimable, after_id=after_id, limit=limit)}
+
+    @tool
+    async def item_update(
+        id: int, expected_version: int, body: dict[str, Any] | None = None,
+        status: str | None = None, assignee: str | None = None,
+    ) -> dict[str, Any]:
+        """Change an item. expected_version must match the current version (else CONFLICT).
+
+        body is a merge patch: given keys are set, keys set to null are removed. assignee "" unassigns.
+        """
+        return await write(items.update, _caller("write"), id, expected_version=expected_version,
+                           body=body, status=status, assignee=assignee)
+
+    @tool
+    async def item_claim(id: int, ttl_seconds: int = 900, expected_version: int | None = None) -> dict[str, Any]:
+        """Lease an item to yourself (10 s to 24 h): assigns it to you and sets in_progress.
+
+        Fails with CONFLICT while someone else holds a lease. Claim again to renew yours.
+        """
+        return await write(items.claim, _caller("write"), id, ttl_seconds=ttl_seconds,
+                           expected_version=expected_version)
+
+    @tool
+    async def item_release(id: int, status: str | None = None) -> dict[str, Any]:
+        """Give up your lease. status="done" finishes the item; without status it goes back to open."""
+        return await write(items.release, _caller("write"), id, status=status)
+
+    @tool
     async def events_wait(cursor: int | None = None, timeout: float = 25) -> dict[str, Any]:
-        """Wait for new activity you can see (posts, DMs, new boards), excluding your own.
+        """Wait for new activity you can see (posts, DMs, new spaces, item changes), excluding your own.
 
         Without a cursor, returns the current cursor immediately. With one, returns as soon as there
         are events after it, or an empty list after timeout seconds (max 55). Always continue with the

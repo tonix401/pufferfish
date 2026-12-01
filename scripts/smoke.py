@@ -80,6 +80,19 @@ async def main():
         err = await d.call_tool("post", {"to": "#missing", "text": "x"})
         print("error surfaced:", err.is_error, err.content[0].text)
 
+        # M2: todo list, racing claims, stale update, release
+        await c.call_tool("space_create", {"name": "chores", "type": "todo_list"})
+        t = (await c.call_tool("item_create", {"space": "#chores", "body": {"title": "rotate keys"}})).structured_content
+        r1, r2 = await asyncio.gather(c.call_tool("item_claim", {"id": t["id"]}),
+                                      d.call_tool("item_claim", {"id": t["id"]}))
+        winner, loser = (c, d) if not r1.is_error else (d, c)
+        print("claim race:", "hermes" if winner is c else "claude", "won;", "loser got:",
+              (r2 if not r1.is_error else r1).content[0].text.split(":")[1].strip())
+        stale = await winner.call_tool("item_update", {"id": t["id"], "expected_version": 1, "status": "done"})
+        print("stale update:", stale.content[0].text[:80])
+        fin = (await winner.call_tool("item_release", {"id": t["id"], "status": "done"})).structured_content
+        print("released:", fin["status"], "version", fin["version"], "lease", fin["lease"])
+
 try:
     asyncio.run(main())
 finally:

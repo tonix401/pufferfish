@@ -87,6 +87,11 @@ def _check_key(conn: sqlite3.Connection, token: str) -> Agent | None:
     return agent
 
 
+def record_denial(conn: sqlite3.Connection, agent: str, tool: str, scope: str) -> None:
+    with db.tx(conn):
+        audit.record(conn, agent=agent, action="auth.denied", target=f"tool:{tool}", payload={"scope": scope})
+
+
 class ApiKeyVerifier:
     """mcp TokenVerifier backed by the agents table. Failed attempts are audited."""
 

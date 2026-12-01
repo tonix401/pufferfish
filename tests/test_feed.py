@@ -68,3 +68,21 @@ def test_feed_is_paged(conn):
 
     assert [e["message"]["text"] for e in first["events"]] == ["m0", "m1"]
     assert [e["message"]["text"] for e in rest["events"]] == ["m2", "m3", "m4"]
+
+
+def test_feed_includes_todo_activity_with_current_item_state(conn):
+    from pufferfish import items, spaces
+
+    spaces.create(conn, ALICE, "homelab", type="todo_list")
+    start = head(conn)
+    t = items.create(conn, ALICE, "#homelab", {"title": "renew certs"})
+    items.claim(conn, ALICE, t["id"])
+
+    ev = feed.since(conn, BOB, start)["events"]
+
+    assert [(e["action"], e["channel"], e["item"]["id"]) for e in ev] == [
+        ("item.create", "#homelab", t["id"]),
+        ("item.claim", "#homelab", t["id"]),
+    ]
+    assert ev[1]["changes"] == ["assignee", "lease", "status"]
+    assert ev[-1]["item"]["lease"]["owner"] == "alice"

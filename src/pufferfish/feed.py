@@ -6,10 +6,10 @@ import json
 import sqlite3
 from typing import Any
 
-from . import messages
+from . import items, messages
 from .auth import Agent
 
-NOTIFY = ("message.post", "space.create")
+NOTIFY = ("message.post", "space.create", "item.create", "item.update", "item.claim", "item.release")
 SCAN = 1000  # audit rows scanned per call
 
 
@@ -49,5 +49,11 @@ def since(conn: sqlite3.Connection, agent: Agent, cursor: int, *, limit: int = 1
                 "SELECT * FROM items WHERE id = ?", (json.loads(r["payload"])["item"],)
             ).fetchone()
             ev["message"] = messages.as_message(item, ev["channel"])
+        elif r["action"].startswith("item."):
+            payload = json.loads(r["payload"])
+            row = conn.execute(f"{items._SELECT} WHERE i.id = ?", (payload["item"],)).fetchone()
+            ev["item"] = items.as_item(row)  # current state; payload["version"] is the version this event made
+            ev["version"] = payload["version"]
+            ev["changes"] = payload.get("changes", [])
         out.append(ev)
     return {"cursor": new_cursor, "events": out}
