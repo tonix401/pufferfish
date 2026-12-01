@@ -16,7 +16,14 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e '.[dev]'
-      - run: python -m pytest -q
+      - name: pytest
+        run: |
+          set -o pipefail
+          python -m pytest -q -rfE --tb=short 2>&1 | tee pytest.log || {
+            # Surface failures as annotations (readable without logging in).
+            grep -E "^(FAILED|ERROR) |^E  " pytest.log | head -40 | sed 's/^/::error::/'
+            exit 1
+          }
       - name: wheel installs and runs
         run: |
           python -m pip wheel . --no-deps -w dist
