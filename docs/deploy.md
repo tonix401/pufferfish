@@ -1,8 +1,17 @@
 # Deploying pufferfish
 
-pufferfish is one process with one SQLite file. Back up the file (and its
-`-wal`/`-shm` siblings, or use `sqlite3 pufferfish.db ".backup out.db"`). If you store documents, also back up
-the `files/` directory next to it (in Docker: the `/data` volume); it holds the originals (see documents.md).
+pufferfish is one process with one SQLite file (and, with documents, a `files/` directory next to it; in Docker
+both are in the `/data` volume).
+
+**Backups.** `pufferfish --db /data/pufferfish.db backup --to DIR [--keep 14]` writes a consistent, verified
+snapshot of the database (`pufferfish-<time>.db`), mirrors every document file that DIR/files lacks (they are named
+by SHA-256, copies are verified by hash), prunes old snapshots and writes `DIR/LATEST.json` (time, row counts, any
+document whose file is missing; the exit code is 1 then). Run it from a timer. **Restore:** stop the server, copy a
+snapshot over the database file (delete its `-wal`/`-shm`), copy `DIR/files` back as `files/`, start the server.
+
+**Schema upgrades.** Before applying a migration to an existing database the server copies it to
+`<db dir>/backups/<name>-pre-migration-vN-to-vM-<time>.db` (the newest five are kept) and refuses to migrate if
+that copy cannot be made.
 Pick one of the TLS setups below. Plain HTTP is refused on anything but
 loopback unless you pass `--insecure`.
 

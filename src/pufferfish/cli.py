@@ -118,6 +118,22 @@ def _reindex(args: argparse.Namespace) -> int:
     return 0
 
 
+def _backup(args: argparse.Namespace) -> int:
+    from . import backup
+
+    try:
+        info = backup.run(args.db, args.to, keep=args.keep)
+    except (backup.BackupError, OSError) as e:
+        print(f"backup failed: {e}", file=sys.stderr)
+        return 1
+    print(f"{info['snapshot']} ({info['bytes'] // 1024} KiB, {info['items']} items); files: {info['files_copied']} copied, "
+          f"{info['files_present']} already there")
+    if info["files_missing"]:
+        print(f"WARNING: {len(info['files_missing'])} documents have no file on disk", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _agent(args: argparse.Namespace) -> int:
     conn = db.connect(args.db)
     try:
@@ -263,6 +279,11 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--full", action="store_true")
     r.add_argument("--embedder", default=os.environ.get("PUFFERFISH_EMBEDDER"), help="as for serve")
     r.set_defaults(fn=_reindex)
+
+    b = sub.add_parser("backup", help="snapshot the database and mirror the document files into a folder")
+    b.add_argument("--to", required=True, help="backup folder (created if missing)")
+    b.add_argument("--keep", type=int, default=14, help="how many database snapshots to keep (default 14)")
+    b.set_defaults(fn=_backup)
 
     a = sub.add_parser("agent", help="manage agents and API keys")
     asub = a.add_subparsers(dest="agent_cmd", required=True)

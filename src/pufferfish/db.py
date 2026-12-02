@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, TypeVar
@@ -238,8 +239,44 @@ def connect(path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+KEEP_MIGRATION_BACKUPS = 5
+
+
+def _db_file(conn: sqlite3.Connection) -> Path | None:
+    row = conn.execute("PRAGMA database_list").fetchone()
+    return Path(row[2]) if row and row[2] else None
+
+
+def _backup_before_migrating(conn: sqlite3.Connection, current: int) -> Path | None:
+    """Copy an existing database next to itself before a schema upgrade rewrites it (some migrations drop and
+    recreate tables). Refuses to migrate when the copy cannot be made. Keeps the newest KEEP_MIGRATION_BACKUPS."""
+    file = _db_file(conn)
+    if file is None:  # in-memory
+        return None
+    folder = file.parent / "backups"
+    try:
+        folder.mkdir(exist_ok=True)
+    except OSError as e:
+        raise RuntimeError(f"not migrating {file.name}: the pre-migration backup failed ({e})") from e
+    target = folder / f"{file.stem}-pre-migration-v{current}-to-v{len(MIGRATIONS)}-{time.strftime('%Y%m%d-%H%M%S')}.db"
+    dest = sqlite3.connect(target)
+    try:
+        conn.backup(dest)
+    except (sqlite3.Error, OSError) as e:
+        dest.close()
+        target.unlink(missing_ok=True)
+        raise RuntimeError(f"not migrating {file.name}: the pre-migration backup failed ({e})") from e
+    dest.close()
+    old = sorted(folder.glob(f"{file.stem}-pre-migration-*.db"), key=lambda f: f.stat().st_mtime)
+    for f in old[:-KEEP_MIGRATION_BACKUPS]:
+        f.unlink(missing_ok=True)
+    return target
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
     current = conn.execute("PRAGMA user_version").fetchone()[0]
+    if 0 < current < len(MIGRATIONS):  # an existing database that is about to change shape
+        _backup_before_migrating(conn, current)
     for version, script in enumerate(MIGRATIONS[current:], start=current + 1):
         with tx(conn):
             for stmt in _split(script):

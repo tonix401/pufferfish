@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-02)
+
+- **Backups:** `pufferfish backup --to DIR` (verified snapshot, file mirror, pruning, `LATEST.json`); the server
+  copies an existing database before a schema upgrade and refuses to upgrade without that copy.
 
 - **Notes (knowledge base):** `note_list` spaces with Markdown notes addressed by path; tools `note_view` (folder
   listing / content / line range / old version, suggestions for wrong paths), `note_write` (create; replace with
