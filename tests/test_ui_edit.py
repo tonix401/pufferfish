@@ -150,3 +150,50 @@ def test_the_dashboard_decides_approvals_and_lists_triggers(ui, store):
     assert [t["name"] for t in listed["triggers"]] == ["mon"]
     assert bad.status_code == 400 and done.json()["run"]["status"] == "done"
     assert ui.get("/ui/api/approvals").json() == []
+
+
+def test_the_inbox_lists_agent_note_edits_until_reviewed(ui, store):
+    from pufferfish import auth as a, notes
+
+    bob = Agent("bob", ["read", "write"])
+    a.create_agent(store.conn, "bob", scopes=bob.scopes)
+    notes.write(store.conn, bob, "#kb", "plan.md", "# Plan\none")
+    notes.write(store.conn, bob, "#kb", "plan.md", "# Plan\none\ntwo", expected_version=1)
+    notes.write(store.conn, bob, "#kb", "fresh.md", "# Fresh")
+    post(ui, "notes/save", {"space": "#kb", "path": "mine.md", "content": "by the dashboard"})   # ui:tom is not reviewed
+
+    inbox = ui.get("/ui/api/inbox").json()
+    edits = {e["path"]: e for e in inbox["review"]["edits"]}
+    assert set(edits) == {"plan.md", "fresh.md"}
+    plan = edits["plan.md"]
+    assert plan["agents"] == ["bob"] and plan["changes"] == 2 and plan["created"] and plan["current_version"] == 2
+    assert edits["fresh.md"]["before_version"] is None and inbox["approvals"] == [] and inbox["chain"]["ok"]
+
+    done = post(ui, "review/done", {"seq": plan["last_seq"], "item": plan["item"]})   # one note: the others stay
+    after = {e["path"] for e in ui.get("/ui/api/inbox").json()["review"]["edits"]}
+    assert done.json()["reviewed_seq"] == plan["last_seq"] and after == {"fresh.md"}
+    assert post(ui, "review/done", {"seq": 1, "item": plan["item"]}).json()["reviewed_seq"] == plan["last_seq"]  # never back
+    assert post(ui, "review/done", {}).status_code == 400
+    notes.write(store.conn, bob, "#kb", "plan.md", "# Plan\nthree", expected_version=2)            # a new edit shows again
+    assert {e["path"] for e in ui.get("/ui/api/inbox").json()["review"]["edits"]} == {"plan.md", "fresh.md"}
+    post(ui, "review/done", {"seq": inbox["review"]["head"] + 99})                                 # everything
+    assert ui.get("/ui/api/inbox").json()["review"]["edits"] == []
+
+
+def test_review_knows_the_version_before_an_edit_and_deleted_notes(ui, store):
+    from pufferfish import auth as a, notes
+
+    bob = Agent("bob", ["read", "write"])
+    a.create_agent(store.conn, "bob", scopes=bob.scopes)
+    notes.write(store.conn, ALICE, "#kb", "old.md", "# Old\nv1")
+    head = store.conn.execute("SELECT max(seq) FROM events").fetchone()[0]
+    post(ui, "review/done", {"seq": head})
+    notes.write(store.conn, bob, "#kb", "old.md", "# Old\nv2", expected_version=1)
+    notes.delete(store.conn, bob, "#kb", "old.md")
+    (e,) = ui.get("/ui/api/inbox").json()["review"]["edits"]
+    assert e["before_version"] == 1 and e["deleted"] is True and e["created"] is False
+
+
+def test_the_dashboard_reports_its_modules(ui):
+    me = ui.get("/ui/api/me").json()
+    assert me["modules"] == ["core", "knowledge", "work", "automation", "admin"] and me["notes_space"] == "knowledge"

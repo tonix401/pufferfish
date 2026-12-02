@@ -317,6 +317,26 @@ def routes(store: db.Store, cfg: UiConfig, public_url: str, enabled: tuple[str, 
         return messages.post(store.conn, who, _label(request.path_params["id"]), str(p.get("text") or ""),
                              reply_to=_opt_int(p, "reply_to"))
 
+    def inbox(request: Request) -> dict[str, Any]:
+        s = session(request) or {}
+        user = "ui:" + str(s.get("user"))
+        data = queries.overview(store.conn)
+        if time.monotonic() - chain["at"] > CHAIN_TTL or chain["value"] is None:
+            chain.update(at=time.monotonic(), value=queries.verify_chain(store.conn))
+        out: dict[str, Any] = {"attention": data["attention"], "chain": chain["value"], "approvals": [], "review": None}
+        if "automation" in enabled:
+            out["approvals"] = processes.pending(store.conn)
+        if "knowledge" in enabled:
+            out["review"] = queries.review_edits(store.conn, user)
+        return out
+
+    def review_done(request: Request, who: Agent, p: dict[str, Any]) -> dict[str, Any]:
+        seq = _opt_int(p, "seq")
+        if seq is None:
+            raise errors.Invalid("seq is needed")
+        with db.tx(store.conn):
+            return {"reviewed_seq": queries.mark_reviewed(store.conn, who.name, seq, _opt_int(p, "item"))}
+
     def run_decide(request: Request, who: Agent, p: dict[str, Any]) -> dict[str, Any]:
         return processes.decide(store.conn, who, request.path_params["id"], str(p.get("step") or ""),
                                 str(p.get("decision") or ""), comment=str(p["comment"]) if p.get("comment") else None)
@@ -386,6 +406,8 @@ def routes(store: db.Store, cfg: UiConfig, public_url: str, enabled: tuple[str, 
         Route("/ui/api/graph", api(lambda r: search.graph(c(), None, r.query_params.get("space") or None))),
         Route("/ui/api/processes", api(lambda r: queries.processes(c()))),
         Route("/ui/api/approvals", api(lambda r: processes.pending(c()))),
+        Route("/ui/api/inbox", api(inbox)),
+        Route("/ui/api/review/done", writer(review_done), methods=["POST"]),
         Route("/ui/api/runs/{id:int}/decide", writer(run_decide), methods=["POST"]),
         Route("/ui/api/runs/{id:int}", api(lambda r: queries.run_detail(c(), r.path_params["id"]))),
         Route("/ui/api/jobs", api(lambda r: queries.jobs(c()))),

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.0 (2026-12-02)
+
+From the UX/product review: the knowledge base is the product, the rest plugs in.
+
+- **Modules** (`knowledge`, `work`, `automation`, `admin`, plus an always-on `core`), switched on per server
+  (`serve --modules`) and per key (`agent add --modules`, `agent modules`). Hidden tools are neither listed nor
+  callable; webhook routes and the scheduler need `automation`. A knowledge-only key sees 18 tools instead of 48.
+  See `docs/modules.md`. Migration 13 adds `agents.modules` and `ui_state`.
+- **`catch_up`**: one call at session start. `whoami` now also returns the modules. Instructions are generated from
+  the enabled modules and start with "call catch_up".
+- **`pufferfish client-setup <claude-code|hermes|generic>`**: prints the key command, client config and a tested
+  instruction block.
+- **`search_items kinds`**: narrow to `note`, `document` or `task`.
+- **Dashboard**: four groups (Inbox, Knowledge, Work, Admin) instead of 14 flat pages; the Inbox is the home page
+  with approvals, agent note edits to review (changes, revert, seen) and attention items; undo toast after saving or
+  deleting a note; upload sits in the Knowledge group; groups of switched-off modules are hidden.
+
 ## 0.3.0 (2026-12-02)
 
 - **Automatic processes:** process steps can now branch, retry and wait for a human, and runs can start by

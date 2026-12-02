@@ -21,6 +21,13 @@ pufferfish serve --public-url https://hub.example --oidc-issuer https://idp.exam
 - The MCP endpoint is unchanged: bearer tokens and API keys only. `/ui` accepts only the session cookie
   (HttpOnly, Secure on https, SameSite=Lax, 8 h).
 
+## Navigation (0.4)
+
+Four groups: **Inbox** (home), **Knowledge**, **Work**, **Admin**. The Inbox collects what needs you: approval steps
+waiting for your decision, notes agents changed in the last 14 days (changes, Revert, "seen" per note or for all) and
+the usual attention list. Saving or deleting a note shows an undo toast. Groups of switched-off modules
+(docs/modules.md) are hidden.
+
 ## What it shows
 
 The dashboard is an administrator's view and **ignores space visibility**: private spaces and DMs are shown,

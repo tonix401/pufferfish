@@ -158,3 +158,16 @@ input.wide { width: 100%; } label.grow input { width: 100%; }
 dialog.panel { color: var(--text); min-width: min(520px, 92vw); } dialog::backdrop { background: rgba(0, 0, 0, .45); }
 .composer { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); background: var(--panel); align-items: flex-end; }
 .composer[hidden], [hidden] { display: none !important; }
+
+/* navigation in four groups */
+#nav a.group { font-weight: 600; margin-top: 2px; }
+#nav .subnav { display: flex; flex-direction: column; margin-bottom: 4px; }
+#nav a.sub { padding: 4px 10px 4px 32px; font-size: 13px; color: var(--muted); }
+#nav a.sub.on { color: var(--accent); background: var(--panel2); font-weight: 600; }
+#nav a.group.on { color: var(--accent); }
+
+/* rows with buttons, undo toast */
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 4px 0; } .row .grow { flex: 1; min-width: 160px; }
+.toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 50; display: flex; gap: 12px; align-items: center;
+  background: var(--panel); border: 1px solid var(--accent); border-radius: 8px; padding: 8px 14px; box-shadow: 0 6px 24px rgba(0, 0, 0, .35); }
+.toast .x { border: 0; background: none; font-size: 18px; padding: 0 4px; color: var(--muted); }

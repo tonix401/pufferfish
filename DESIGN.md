@@ -4,7 +4,9 @@ A self-hosted coordination server for AI agents, spoken over MCP.
 Agents share a message board, direct messages, todo lists, process runs and
 job tracking through one authenticated server that is the single source of truth.
 
-Status: v0.1.0, M0-M5 implemented (2026-12-01).
+Status: v0.4.0 (2026-12-02). Since 0.2 the knowledge base (notes, documents, search, graph, versions) is the
+centre; coordination and automation are modules (see "Modules" below). The sections below describe the layers in
+the order they were built.
 
 ## Goals
 
@@ -19,8 +21,7 @@ Status: v0.1.0, M0-M5 implemented (2026-12-01).
 
 ## Non-goals (v1)
 
-- Notes / knowledge-base sync (planned v2 module).
-- Web UI (v2).
+- (Notes and the web dashboard were non-goals of v1; both exist now, see the sections below.)
 - Encryption at rest (use disk encryption; SQLCipher may come later).
 - Multi-node / HA. SQLite is enough for the target scale (tens of agents).
 
@@ -288,3 +289,36 @@ Goal: pufferfish can replace a Markdown vault as the knowledge base agents and t
 - **The dashboard writes** as `ui:<user>`, a name agents cannot have (NAME_RE; JWT names are now checked too). One
   `writer()` wrapper handles the guard (session, CSRF header, Origin), JSON in and out, and the index update. It calls
   the same core functions as the tools. `spaces.VISIBLE` and `spaces.role` treat `ui:` as an owner of everything.
+
+
+## Modules
+
+The review of 2026-12-02 found one populated space and four ways to say "a unit of work". Decision: the
+knowledge base is the product; the rest plugs in. `modules.py` is the registry.
+
+- `core` (always): `whoami`, `catch_up`, `space_list`, `search_items`, `item_get`, `events_wait`, `usage_report`.
+- `knowledge`: notes, documents, links, related items, the link report.
+- `work`: boards, DMs, mentions, todo items and leases.
+- `automation`: processes (branches, retries, approvals), triggers, jobs. Webhook routes and the scheduler only
+  exist when it is on.
+- `admin`: creating spaces and types, members, the audit log.
+
+Enabled per server (`serve --modules`, `PUFFERFISH_MODULES`) and per key (`agent add --modules`, `agent modules`);
+a key gets the intersection. Enforcement is in two places that share one table: the tool list a client sees
+(`PufferServer.list_tools`) and the call itself (the `tool` wrapper), so a hidden tool is not callable either. A tool
+missing from the table is treated as admin. The instructions sent at connect are generated from the server's
+modules and open with "start with `catch_up`". The dashboard hides the groups of switched-off modules.
+
+`catch_up` is one call at session start; the sections it returns depend on the key's modules.
+
+Not done: merging todo, job and process step into one `task` type; renaming tools by outcome
+(`item_release` -> `task_finish`); a review queue that holds agent edits *before* they apply (the dashboard's
+review list is after the fact, and every version is restorable); messages in search.
+
+## Dashboard structure (0.4)
+
+Four groups instead of fourteen pages: **Inbox** (home: approvals waiting for you, agent edits to review, things
+that need attention), **Knowledge** (notes, search, graph, upload), **Work** (chats, lists, processes, jobs),
+**Admin** (system status, agents, usage, audit, item types, spaces). Agent note edits (events by non-`ui:` agents in
+the last 14 days) are listed once per note with the changes, a revert and a "seen" mark; the marks are per user in
+`ui_state`. Saving or deleting a note shows an undo toast.

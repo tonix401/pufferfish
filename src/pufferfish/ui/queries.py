@@ -499,3 +499,64 @@ def usage(conn: sqlite3.Connection, days: int = 14) -> dict[str, Any]:
             "cost_usd": round(sum(r["cost_usd"] or 0 for r in reports), 4),
         },
     }
+
+
+# ---------------------------------------------------------------- inbox: what needs the user
+
+
+REVIEW_DAYS = 14
+NOTE_ACTIONS = ("note.create", "note.write", "note.edit", "note.move", "note.delete")
+
+
+def reviewed_seq(conn: sqlite3.Connection, user: str) -> int | None:
+    r = conn.execute("SELECT value FROM ui_state WHERE user = ? AND key = 'reviewed_seq'", (user,)).fetchone()
+    return int(r["value"]) if r else None
+
+
+def mark_reviewed(conn: sqlite3.Connection, user: str, seq: int, item: int | None = None) -> int:
+    """Count changes up to seq as seen: for one note (item), or for everything. Never moves backwards."""
+    key = "reviewed_seq" if item is None else f"reviewed_item:{int(item)}"
+    row = conn.execute("SELECT value FROM ui_state WHERE user = ? AND key = ?", (user, key)).fetchone()
+    seq = max(int(seq), int(row["value"]) if row else 0)
+    conn.execute("INSERT INTO ui_state (user, key, value) VALUES (?, ?, ?)"
+                 " ON CONFLICT (user, key) DO UPDATE SET value = excluded.value", (user, key, str(seq)))
+    return seq
+
+
+def review_edits(conn: sqlite3.Connection, user: str, limit: int = 100) -> dict[str, Any]:
+    """Note changes made by agents (not by the dashboard) since the user last marked them reviewed, one row per note.
+
+    Every version is kept, so review is after the fact: look at the diff, revert if wrong, or mark as seen."""
+    since = reviewed_seq(conn, user)
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=REVIEW_DAYS)).isoformat(timespec="seconds")
+    marks = ",".join("?" * len(NOTE_ACTIONS))
+    rows = conn.execute(
+        f"SELECT seq, ts, agent, action, payload FROM events WHERE action IN ({marks}) AND agent NOT LIKE 'ui:%'"
+        " AND seq > ? AND ts >= ? ORDER BY seq", (*NOTE_ACTIONS, since or 0, cutoff)).fetchall()
+    head = conn.execute("SELECT coalesce(max(seq), 0) FROM events").fetchone()[0]
+    seen = {int(k.split(":")[1]): int(v) for k, v in conn.execute(
+        "SELECT key, value FROM ui_state WHERE user = ? AND key LIKE 'reviewed_item:%'", (user,))}
+    by_item: dict[int, dict[str, Any]] = {}
+    for r in rows:
+        p = json.loads(r["payload"])
+        iid = p.get("item")
+        if iid is None or r["seq"] <= seen.get(iid, 0):
+            continue
+        e = by_item.setdefault(iid, {"item": iid, "agents": [], "actions": [], "first_seq": r["seq"], "first_version": p.get("version"),
+                                     "created": r["action"] == "note.create", "changes": 0})
+        e.update(last_seq=r["seq"], ts=r["ts"], last_version=p.get("version"))
+        e["changes"] += 1
+        if r["agent"] not in e["agents"]:
+            e["agents"].append(r["agent"])
+        if r["action"] not in e["actions"]:
+            e["actions"].append(r["action"])
+    out = []
+    for e in sorted(by_item.values(), key=lambda x: -x["last_seq"])[:limit]:
+        it = conn.execute(f"{items._SELECT} WHERE i.id = ?", (e["item"],)).fetchone()
+        if it is None:
+            continue
+        body = json.loads(it["body"])
+        out.append({**e, "space": "#" + it["s_name"], "path": body.get("path"), "title": search.title_of(body, f"item {e['item']}"),
+                    "current_version": it["version"], "deleted": it["status"] == "archived",
+                    "before_version": (e["first_version"] - 1) if e["first_version"] and e["first_version"] > 1 and not e["created"] else None})
+    return {"edits": out, "head": head, "since": since, "days": REVIEW_DAYS}

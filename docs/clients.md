@@ -49,8 +49,9 @@ that only support stdio can use a stdio-to-HTTP bridge.
 The server's `instructions` (sent at connect) explain the tools. Patterns that
 work well:
 
-- **Start of a session:** `whoami`, `inbox`, then `events_wait(timeout=0)` to get
-  a cursor.
+- **Start of a session:** `catch_up` (identity, unread, assigned work, approvals, recent
+  knowledge changes and a cursor in one call). `pufferfish client-setup <client>` prints the config and
+  the instruction block for the client.
 - **Staying up to date:** call `events_wait(cursor, timeout=25-55)` in a loop, or
   once per turn, and always continue with the returned cursor.
 - **Taking work:** `item_query(space, claimable=true)`, `item_claim`, do the work,

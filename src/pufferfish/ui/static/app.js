@@ -138,8 +138,75 @@ function itemRows(list, extra) {
     extra === 'Lease' ? (it.lease ? until(it.lease.until) : 'expired ' + ago(it.updated_at)) : when(it.updated_at)]));
 }
 
+// ---------------------------------------------------------------- inbox: what needs you
+
+/** A toast with an optional Undo that stays for a few seconds. */
+function toast(message, undo) {
+  document.querySelectorAll('.toast').forEach(t => t.remove());
+  const el = h('div', {class: 'toast'}, h('span', {}, message));
+  const close = () => el.remove();
+  if (undo) el.append(h('button', {onclick: async () => { try { await undo(); } catch (e) { alert(e.message); } close(); }}, 'Undo'));
+  el.append(h('button', {class: 'x', title: 'Dismiss', onclick: close}, '×'));
+  document.body.append(el);
+  setTimeout(close, 10000);
+}
+/** Put a deleted note back (the version moved on when it was archived, so read it fresh). */
+async function undeleteItem(id) {
+  const d = await api(`items/${id}`);
+  await send(`items/${id}/update`, {expected_version: d.item.version, status: 'open'});
+}
+
+function reviewRow(e, after) {
+  const detail = h('div', {class: 'vdetail'}); detail.hidden = true;
+  const verb = e.deleted ? 'deleted' : e.created ? 'created' : e.actions.includes('note.move') && e.actions.length === 1 ? 'moved' : 'edited';
+  const show = h('button', {onclick: async () => {
+    detail.hidden = !detail.hidden;
+    if (detail.hidden || detail.childNodes.length) return;
+    const revs = await api(`items/${e.item}/revisions`);
+    const now = revs.find(r => r.version === e.current_version), older = e.before_version ? revs.find(r => r.version === e.before_version) : null;
+    detail.replaceChildren(now ? (older ? diffView(versionText(older), versionText(now)) : pre(versionText(now))) : h('div', {class: 'muted small'}, 'No stored version to compare.'));
+  }}, e.created ? 'Content' : 'Changes');
+  const revert = h('button', {title: e.deleted ? 'Put the note back' : e.created ? 'Delete the note again' : 'Go back to the version before these edits', onclick: async () => {
+    try {
+      if (e.deleted) { await undeleteItem(e.item); }
+      else if (e.created) { await send('notes/delete', {space: e.space, path: e.path}); }
+      else if (e.before_version) { await send(`items/${e.item}/restore`, {version: e.before_version, expected_version: e.current_version}); }
+      else return alert('Nothing earlier to go back to.');
+      await send('review/done', {seq: e.last_seq, item: e.item}); toast(`Reverted ${e.path || e.title}`); await after();
+    } catch (err) { alert(err.message); }
+  }}, e.deleted ? 'Restore' : 'Revert');
+  const ok = h('button', {class: 'primary', title: 'Mark as seen', onclick: async () => { await send('review/done', {seq: e.last_seq, item: e.item}); await after(); }}, 'OK');
+  return h('div', {class: 'result'},
+    h('div', {class: 'row'}, link(`#/items/${e.item}`, e.path || e.title), ' ', badge(verb, verb === 'deleted' ? 'st-warn' : ''), ' ',
+      ...e.agents.map(a => [agent(a), ' ']), h('span', {class: 'muted small'}, `${e.changes} change${e.changes > 1 ? 's' : ''} · `, when(e.ts))),
+    h('div', {class: 'row'}, show, ' ', revert, ' ', ok), detail);
+}
+
+async function inboxView() {
+  const v = simple('Inbox', 'inbox', d => {
+    const again = () => v.reset();
+    const attention = d.attention.length;
+    const parts = [];
+    if (!d.chain.ok) parts.push(h('div', {class: 'panel bad-text'}, h('strong', {}, 'The audit chain is broken. '), link('#/audit', 'Open the audit log')));
+    if (d.approvals.length) parts.push(h('div', {class: 'panel'}, h('h2', {}, `Waiting for your decision (${d.approvals.length})`),
+      ...d.approvals.map(x => h('div', {class: 'result'}, h('strong', {}, x.title), ' ', h('span', {class: 'muted small'}, `${x.space} · `), link(`#/runs/${x.run}`, x.run_title),
+        h('span', {class: 'muted small'}, ` · ${ago(x.waiting_since)}`), x.description ? h('p', {}, x.description) : null, decideBox(x.run, x.step, again)))));
+    if (d.review && d.review.edits.length) parts.push(h('div', {class: 'panel'},
+      h('div', {class: 'row'}, h('h2', {}, `Agent edits to review (${d.review.edits.length})`),
+        h('button', {title: 'Mark everything as seen', onclick: async () => { await send('review/done', {seq: d.review.head}); again(); }}, 'Mark all as seen')),
+      h('p', {class: 'muted small'}, `Notes agents changed in the last ${d.review.days} days. Every version is kept, so Revert is safe.`),
+      ...d.review.edits.map(e => reviewRow(e, again))));
+    if (attention) parts.push(h('div', {class: 'panel'}, h('h2', {}, `Needs attention (${attention})`), d.attention.map(a => h('div', {class: 'attn'},
+      badge(a.kind === 'stale' ? 'stale' : a.kind, a.kind === 'stale' || a.kind === 'failed' ? 'st-bad' : 'st-warn'),
+      itemLink(a.item), h('span', {class: 'muted'}, `${a.title} · ${a.item.space} · `, a.item.assignee ? agent(a.item.assignee) : 'unassigned', ' · ', when(a.item.updated_at))))));
+    if (!parts.length) parts.push(h('div', {class: 'empty'}, 'Nothing needs you. ', link('#/notes', 'Open the knowledge base →')));
+    return parts;
+  });
+  return v;
+}
+
 async function overview() {
-  const v = simple('Overview', 'overview', d => {
+  const v = simple('System status', 'overview', d => {
     const stale = d.attention.filter(a => a.kind === 'stale').length;
     const chain = d.chain;
     return [
@@ -376,8 +443,11 @@ async function itemView(id) {
       v.el.lastChild.hidden = true;
     }
     async function remove() {
-      if (!confirm(`Delete ${it.body.path}? It can be restored from the Notes page.`)) return;
-      try { await send('notes/delete', {space: it.space, path: it.body.path}); v.reset(); } catch (e) { alert(e.message); }
+      
+      try {
+        await send('notes/delete', {space: it.space, path: it.body.path}); v.reset();
+        toast(`Deleted ${it.body.path}`, async () => { await undeleteItem(it.id); location.reload(); });
+      } catch (e) { alert(e.message); }
     }
     async function undelete() {
       try { await send(`items/${it.id}/update`, {expected_version: it.version, status: 'open'}); v.reset(); } catch (e) { alert(e.message); }
@@ -1041,6 +1111,8 @@ function noteEditor(it, space, done) {
         ? await send('notes/save', {space: it.space, path: b.path, new_path: path.value, title: title.value || null, content: text.value, expected_version: it.version})
         : await send('notes/save', {space, path: path.value, title: title.value || null, content: text.value});
       done(r);
+      if (it && r && r.version) toast(`Saved ${b.path}`, async () => { await send(`items/${it.id}/restore`, {version: it.version, expected_version: r.version}); location.reload(); });
+      else if (!it) toast(`Created ${path.value}`, async () => { await send('notes/delete', {space, path: path.value}); location.reload(); });
     } catch (e) { err.textContent = e.message; } finally { busy = false; }
   }
   text.addEventListener('keydown', e => {
@@ -1270,22 +1342,41 @@ async function newList(kind) {
 
 // ---------------------------------------------------------------- shell
 
-const NAV = [['overview', 'Overview'], ['chats', 'Chats'], ['notes', 'Notes'], ['lists', 'Lists'], ['upload', 'Upload'], ['search', 'Search'], ['graph', 'Graph'], ['processes', 'Processes'], ['jobs', 'Jobs'], ['agents', 'Agents'], ['usage', 'Usage'], ['audit', 'Audit log'], ['types', 'Item types'], ['spaces', 'Spaces']];
+const GROUPS = [
+  {key: 'inbox', label: 'Inbox', icon: '✉', pages: [['inbox', 'Inbox']]},
+  {key: 'knowledge', label: 'Knowledge', icon: '✎', need: ['knowledge'], pages: [['notes', 'Notes'], ['search', 'Search'], ['graph', 'Graph'], ['upload', '＋ Upload']]},
+  {key: 'work', label: 'Work', icon: '✔', need: ['work', 'automation'], pages: [['chats', 'Chats', 'work'], ['lists', 'Lists', 'work'], ['processes', 'Processes', 'automation'], ['jobs', 'Jobs', 'automation']]},
+  {key: 'admin', label: 'Admin', icon: '⚙', pages: [['overview', 'System status'], ['agents', 'Agents'], ['usage', 'Usage'], ['audit', 'Audit log'], ['types', 'Item types'], ['spaces', 'Spaces']]},
+];
+const PAGE_GROUP = {inbox: 'inbox', notes: 'knowledge', search: 'knowledge', graph: 'knowledge', upload: 'knowledge', chats: 'work', lists: 'work', processes: 'work',
+  runs: 'work', jobs: 'work', overview: 'admin', agents: 'admin', usage: 'admin', audit: 'admin', types: 'admin', spaces: 'admin'};
 const ROUTES = [
-  [/^overview$/, overview], [/^upload(?:\?(.*))?$/, uploadView], [/^notes(?:\?(.*))?$/, notesView], [/^search(?:\?(.*))?$/, searchView], [/^graph(?:\?(.*))?$/, graphView], [/^chats(?:\/(\d+))?$/, chats], [/^lists$/, listsIndex], [/^lists\/(\d+)$/, listView], [/^items\/(\d+)$/, itemView],
+  [/^inbox$/, inboxView], [/^overview$/, overview], [/^upload(?:\?(.*))?$/, uploadView], [/^notes(?:\?(.*))?$/, notesView], [/^search(?:\?(.*))?$/, searchView], [/^graph(?:\?(.*))?$/, graphView], [/^chats(?:\/(\d+))?$/, chats], [/^lists$/, listsIndex], [/^lists\/(\d+)$/, listView], [/^items\/(\d+)$/, itemView],
   [/^processes$/, processesView], [/^runs\/(\d+)$/, runView], [/^jobs$/, jobsView], [/^agents$/, agentsView], [/^usage$/, usageView],
   [/^audit$/, auditView], [/^types$/, typesView], [/^spaces$/, spacesView],
 ];
+let lastGroup = 'inbox';
+const has = m => !ME || !ME.modules || ME.modules.includes(m);
 let current = null, navAttention = 0, token = 0;
 
 function paintNav(active) {
   const nav = document.getElementById('nav');
-  nav.replaceChildren(...NAV.map(([k, label]) => h('a', {href: '#/' + k, class: active === k ? 'on' : ''}, label, k === 'overview' && navAttention ? h('span', {class: 'alert'}, navAttention) : '')));
+  const grp = PAGE_GROUP[active] || lastGroup;
+  lastGroup = grp;
+  const shown = GROUPS.filter(g => !g.need || g.need.some(has));
+  nav.replaceChildren(...shown.map(g => {
+    const pages = g.pages.filter(p => !p[2] || has(p[2]));
+    const head = h('a', {href: '#/' + pages[0][0], class: 'group' + (grp === g.key ? ' on' : ''), title: g.label}, h('span', {}, g.icon + '  ' + g.label),
+      g.key === 'inbox' && navAttention ? h('span', {class: 'alert'}, navAttention) : '');
+    if (grp !== g.key || pages.length < 2) return head;
+    return h('div', {class: 'subnav'}, head, ...pages.map(([k, label]) => h('a', {href: '#/' + k, class: 'sub' + (active === k ? ' on' : '')}, label)));
+  }));
 }
 
 async function route() {
   const mine = ++token;
-  const path = (location.hash || '#/overview').replace(/^#\//, '');
+  await meInfo().catch(() => null);
+  const path = (location.hash || '#/inbox').replace(/^#\//, '');
   document.body.classList.remove('menu-open');
   document.getElementById('status').textContent = '';
   for (const [re, make] of ROUTES) {
@@ -1306,7 +1397,7 @@ async function route() {
     }
     return;
   }
-  location.hash = '#/overview';
+  location.hash = '#/inbox';
 }
 
 async function tick() {
@@ -1316,7 +1407,7 @@ async function tick() {
   catch (e) { if (mine === token) document.getElementById('status').textContent = '○ ' + (e.message || 'offline'); }
 }
 async function navBadge() {
-  try { const d = await api('overview'); navAttention = d.attention.length; paintNav((location.hash || '#/overview').replace(/^#\//, '').split(/[/?]/)[0]); } catch (e) { /* ignore */ }
+  try { const d = await api('inbox'); navAttention = d.attention.length + d.approvals.length + (d.review ? d.review.edits.length : 0); paintNav((location.hash || '#/inbox').replace(/^#\//, '').split(/[/?]/)[0]); } catch (e) { /* ignore */ }
 }
 
 document.getElementById('q').addEventListener('keydown', e => {

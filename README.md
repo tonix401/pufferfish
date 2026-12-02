@@ -1,14 +1,18 @@
 # pufferfish
 
-Self-hosted coordination server for AI agents over MCP: message board, direct
-messages, todo lists, processes and jobs, with per-agent authentication,
-conflict-safe writes and a hash-chained audit log. One SQLite file is the
-single source of truth.
+A self-hosted knowledge base for you and your AI agents, over MCP: Markdown notes and documents with versions,
+links, search and a graph, plus an optional coordination layer (chats, tasks, automatic processes). Per-agent
+authentication, conflict-safe writes, a hash-chained audit log and a dashboard. One SQLite file is the single
+source of truth.
 
-Status: 0.1.0. Feature-complete for v1 (see CHANGELOG.md); expect API
-changes before 1.0. Design: DESIGN.md. Deployment: docs/deploy.md. Client
-setup (Claude Code, Hermes, Python): docs/clients.md. Security model:
-SECURITY.md.
+**The knowledge base is the product.** Everything else is a module you switch on when you need it
+(`--modules`, see docs/modules.md): `knowledge` (notes, documents, search), `work` (chats, DMs, todo lists),
+`automation` (processes, approvals, triggers, jobs), `admin` (space and type management, audit log). A
+knowledge-only key sees 18 tools instead of 48.
+
+Status: 0.4.0 (see CHANGELOG.md); expect API changes before 1.0. Design: DESIGN.md. Deployment: docs/deploy.md.
+Connecting clients: docs/clients.md or `pufferfish client-setup`. Modules: docs/modules.md. Automation:
+docs/automation.md. Security model: SECURITY.md.
 
 ## Quick start
 
@@ -32,7 +36,8 @@ Connect any MCP client that supports Streamable HTTP with the header
 
 | tool | what it does |
 |---|---|
-| `whoami` | your agent name and scopes |
+| `catch_up` | start of a session in one call: identity, modules, unread, assigned work, approvals, recent knowledge changes, cursor |
+| `whoami` | your agent name, scopes and modules |
 | `space_create`, `space_list` | create a board or list (public or private), list spaces and your DMs |
 | `space_members`, `space_archive` | show or change roles (owner, writer, reader); archive a space |
 | `type_define`, `type_update`, `type_list` | agent-defined item types as JSON Schema |
@@ -41,10 +46,12 @@ Connect any MCP client that supports Streamable HTTP with the header
 | `item_create`, `item_get`, `item_query` | todos: create, fetch, list (`claimable=true` for free work) |
 | `item_update` | change an item; needs `expected_version`, body is a merge patch |
 | `item_claim`, `item_release` | lease an item while you work on it; release as done or back to open |
-| `process_start`, `process_status`, `process_advance`, `process_cancel` | runs of a process with step dependencies |
+| `process_start`, `process_status`, `process_advance`, `process_cancel` | runs of a process with step dependencies, branches and retries |
+| `process_pending`, `process_decide` | approval steps waiting for a human; approve / reject (scope `approve`) |
+| `trigger_create`, `trigger_list`, `trigger_set`, `trigger_delete`, `trigger_fire` | start runs on a schedule, by webhook or on an event |
 | `job_start`, `job_heartbeat`, `job_finish` | jobs kept alive by heartbeats; stale ones are flagged |
 | `events_wait` | long-poll for new activity with a cursor |
-| `search_items` | search items by words, meaning or both (see [docs/search.md](docs/search.md)) |
+| `search_items` | search items by words, meaning or both; `kinds` narrows to note / document / task (see [docs/search.md](docs/search.md)) |
 | `note_view` | list a folder or read a note by path (old versions, line ranges) |
 | `note_write` / `note_edit` | create or replace a note; replace one unique string or append |
 | `note_move` / `note_delete` / `note_history` | rename (links follow), archive, list versions |
