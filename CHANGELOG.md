@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0 (2026-12-02)
+
+- **Automatic processes:** process steps can now branch, retry and wait for a human, and runs can start by
+  themselves. See `docs/automation.md`.
+  - `when` on a step (conditions on run inputs or an earlier step's `result`; `all`/`any`/`not`). A false condition
+    marks the step done and skipped, so what follows still runs. A step may only read steps it waits for.
+  - `retries` (0-5): a failed step is re-opened, with `retried` and `last_error` kept; the run fails after the last try.
+  - `approval` steps (with `on_reject: continue` to branch on a "no"): agents cannot claim or finish them. A human
+    decides with `process_decide` or the dashboard. New scope `approve` (admin has it); `process_pending` lists them.
+  - `process_advance` takes a short `result`.
+  - Triggers (migration 12): `trigger_create|list|set|delete|fire`. Kinds: `schedule` (cron with time zone, or
+    every N seconds), `webhook` (`POST /hooks/<id>`, secret token, rate limit, `Idempotency-Key`), `event` (a run
+    per new item/message/note in a watched space). Each firing slot starts at most one run; missed slots fire once,
+    not all. Runs act with the creator's authority and the trigger disables itself if that is revoked.
+  - Dashboard: a "waiting for your decision" panel with approve / reject, and triggers per process.
+
 ## 0.2.0 (2026-12-02)
 
 - **Backups:** `pufferfish backup --to DIR` (verified snapshot, file mirror, pruning, `LATEST.json`); the server

@@ -132,3 +132,21 @@ def test_agents_cannot_pose_as_the_dashboard():
             auth.create_agent(c, "ui:tom", scopes=["read"])
     finally:
         c.close()
+
+
+def test_the_dashboard_decides_approvals_and_lists_triggers(ui, store):
+    from pufferfish import processes, triggers
+
+    spaces.create(store.conn, ALICE, "weekly", type="process", definition={"steps": [
+        {"id": "ok", "title": "Publish?", "approval": True, "description": "Send it"}]})
+    triggers.create(store.conn, ALICE, "#weekly", "mon", "schedule", {"cron": "0 7 * * 1"})
+    run = processes.start(store.conn, ALICE, "#weekly", "wk 49")["run"]["id"]
+    seen = ui.get("/ui/api/approvals").json()
+    listed = next(p for p in ui.get("/ui/api/processes").json() if p["label"] == "#weekly")
+    bad = post(ui, f"runs/{run}/decide", {"step": "ok", "decision": "maybe"})
+    done = post(ui, f"runs/{run}/decide", {"step": "ok", "decision": "approve", "comment": "ok"})
+
+    assert [(a["run"], a["step"], a["description"]) for a in seen] == [(run, "ok", "Send it")]
+    assert [t["name"] for t in listed["triggers"]] == ["mon"]
+    assert bad.status_code == 400 and done.json()["run"]["status"] == "done"
+    assert ui.get("/ui/api/approvals").json() == []

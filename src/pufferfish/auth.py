@@ -12,7 +12,7 @@ from mcp.server.auth.provider import AccessToken
 
 from . import audit, db
 
-SCOPES = ("read", "write", "admin")
+SCOPES = ("read", "write", "approve", "admin")
 KEY_PREFIX = "pf_"
 # Agent names appear in "@name" mentions and DM channels, so they share the channel-name rules.
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")

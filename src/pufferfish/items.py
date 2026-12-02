@@ -203,7 +203,7 @@ def _guard(row: sqlite3.Row, agent: Agent, expected_version: int | None, conn: s
 
 DOC_FIXED = ("filename", "mime", "size", "sha256", "pages", "text_status")  # describe the stored file
 
-STEP_FIXED = ("step", "title", "needs", "ttl_seconds")
+STEP_FIXED = ("step", "title", "needs", "ttl_seconds", "when", "retries", "approval", "description", "on_reject")
 
 
 def _process_guard(row: sqlite3.Row, *, status: str | None = None, body: dict[str, Any] | None = None) -> None:
@@ -214,6 +214,8 @@ def _process_guard(row: sqlite3.Row, *, status: str | None = None, body: dict[st
         raise errors.Invalid(f"item {row['id']} is a process run, managed by pufferfish; use process_cancel")
     if status == "blocked":
         raise errors.Invalid("steps become blocked/unblocked automatically from their needs")
+    if json.loads(row["body"]).get("approval") and status is not None:
+        raise errors.Invalid("this step needs a human decision: process_decide (scope approve), not a status change")
     if status is not None and row["status"] == "blocked":
         needs = json.loads(row["body"])["needs"]
         raise errors.Invalid(f"step is blocked until {needs} are done")
@@ -329,6 +331,8 @@ def claim(
         _guard(row, agent, expected_version, conn)
         if row["s_type"] == "process" and not row["parent_id"]:
             _process_guard(row)
+        if row["s_type"] == "process" and row["parent_id"] and json.loads(row["body"]).get("approval"):
+            raise errors.Invalid("this step needs a human decision: process_decide (scope approve); it cannot be claimed")
         if row["status"] not in OPEN_STATUSES:
             raise errors.Invalid(f"item {item_id} is {row['status']}; only open or in_progress items can be claimed")
         until = (utcnow() + timedelta(seconds=ttl_seconds)).isoformat(timespec="microseconds")

@@ -11,7 +11,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .. import audit, items, search
+from .. import audit, items, search, triggers
 
 SHORT = 160
 
@@ -182,6 +182,7 @@ def processes(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             run["step_counts"] = {x["status"]: x["n"] for x in conn.execute(
                 "SELECT status, count(*) AS n FROM items WHERE parent_id = ? GROUP BY status", (run["id"],))}
         d["runs"] = runs
+        d["triggers"] = [t for t in triggers.list_for(conn, None) if t["space"] == d["label"]]
         out.append(d)
     return out
 

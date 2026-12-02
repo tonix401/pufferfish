@@ -423,12 +423,41 @@ function itemBody(it, links) {
 
 // ---------------------------------------------------------------- processes
 
+/** Approve / reject buttons for one waiting step. */
+function decideBox(run, step, after) {
+  const comment = h('input', {type: 'text', placeholder: 'Comment (optional)', class: 'grow'});
+  const go = async decision => {
+    try { await send(`runs/${run}/decide`, {step, decision, comment: comment.value}); await after(); } catch (e) { alert(e.message); }
+  };
+  return h('div', {class: 'row'}, comment, h('button', {onclick: () => go('approve')}, 'Approve'), h('button', {onclick: () => go('reject')}, 'Reject'));
+}
+
+function triggerLine(t) {
+  const when_ = t.kind === 'schedule' ? (t.config.cron ? `cron ${t.config.cron}${t.config.tz ? ' ' + t.config.tz : ''}` : `every ${t.config.every_seconds} s`)
+    : t.kind === 'webhook' ? `POST /hooks/${t.id}` : `${t.config.actions.join(', ')} in ${t.config.space}`;
+  return [t.name, t.kind, when_, t.enabled ? badge('on') : badge('off', 'st-stale'), t.next_due ? when(t.next_due) : '–', t.last_fired_at ? when(t.last_fired_at) : '–', t.fires,
+    t.last_error ? h('span', {class: 'bad-text'}, t.last_error) : ''];
+}
+
 async function processesView() {
-  return simple('Processes', 'processes', ps => ps.length ? ps.map(p => [
+  const wait = h('div');
+  const paintWait = async () => {
+    const a = await api('approvals');
+    wait.replaceChildren(...(a.length ? [h('div', {class: 'panel'}, h('h2', {}, `Waiting for your decision (${a.length})`),
+      ...a.map(x => h('div', {class: 'result'}, h('strong', {}, x.title), ' ', h('span', {class: 'muted small'}, `${x.space} · `), link(`#/runs/${x.run}`, x.run_title),
+        h('span', {class: 'muted small'}, ` · ${ago(x.waiting_since)}`), x.description ? h('p', {}, x.description) : null,
+        x.inputs && Object.keys(x.inputs).length ? h('pre', {class: 'small'}, JSON.stringify(x.inputs, null, 1)) : null,
+        decideBox(x.run, x.step, paintWait))))] : []));
+  };
+  paintWait().catch(() => {});
+  const view = await simple('Processes', 'processes', ps => ps.length ? ps.map(p => [
     h('h2', {}, p.label, p.private ? ' 🔒' : ''),
     p.definition ? h('p', {class: 'muted'}, p.definition.steps.map(st => st.id + (st.needs.length ? ` ← ${st.needs.join(', ')}` : '')).join('  ·  ')) : null,
+    p.triggers && p.triggers.length ? table(['Trigger', 'Kind', 'When', 'State', 'Next', 'Last fired', 'Runs', 'Error'], p.triggers.map(triggerLine)) : null,
     table(['Run', 'Status', 'Steps', 'Started by', 'Updated'], p.runs.map(r => [link(`#/runs/${r.id}`, `${itemTitle(r)} (#${r.id})`), badge(r.status), stepCounts(r.step_counts), agent(r.created_by), when(r.updated_at)]), 'No runs yet.')])
     : h('div', {class: 'empty'}, 'No process definitions yet.'));
+  view.el.insertBefore(wait, view.el.children[1] || null);
+  return view;
 }
 
 function graph(steps, openItem) {
@@ -468,6 +497,8 @@ async function runView(id) {
     return [
       h('div', {class: 'panel'}, h('h1', {}, itemTitle(r), ' ', badge(r.status)),
         kv({process: r.space, started: `${r.created_by}, ${fDateTime.format(date(r.created_at))}`, updated: fDateTime.format(date(r.updated_at)), inputs: r.body.inputs || '–'})),
+      ...d.steps.filter(st => st.body.approval && st.status === 'open').map(st => h('div', {class: 'panel'}, h('h2', {}, `Waiting for your decision: ${st.body.title}`),
+        st.body.description ? h('p', {}, st.body.description) : null, decideBox(r.id, st.body.step, () => location.reload()))),
       ...section('Steps', graph(d.steps, sid => { location.hash = `#/items/${sid}`; })),
       ...section('Step list', itemRows(d.steps)),
       ...section('History', historyList(d.history)),

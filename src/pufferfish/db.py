@@ -225,6 +225,29 @@ MIGRATIONS: list[str] = [
     DROP TABLE item_revisions;
     ALTER TABLE item_revisions_new RENAME TO item_revisions;
     """,
+    # 12: triggers start process runs (see triggers.py)
+    """
+    CREATE TABLE triggers (
+        id            INTEGER PRIMARY KEY,
+        name          TEXT NOT NULL UNIQUE,
+        space_id      INTEGER NOT NULL REFERENCES spaces(id),
+        kind          TEXT NOT NULL,              -- schedule | webhook | event
+        config        TEXT NOT NULL,
+        title         TEXT NOT NULL,              -- run title; {name} {date} {time} and scalar inputs are filled in
+        inputs        TEXT NOT NULL DEFAULT '{}',
+        enabled       INTEGER NOT NULL DEFAULT 1,
+        created_by    TEXT NOT NULL,              -- the agent whose authority the runs are started with
+        created_at    TEXT NOT NULL,
+        next_due      TEXT,                       -- schedules: next slot (UTC)
+        cursor        INTEGER,                    -- events: last audit seq looked at
+        token_hash    TEXT,                       -- webhooks: sha256 of the secret
+        last_fired_at TEXT,
+        last_run      INTEGER,
+        fires         INTEGER NOT NULL DEFAULT 0,
+        last_error    TEXT
+    );
+    CREATE INDEX triggers_due ON triggers (kind, enabled, next_due);
+    """,
 ]
 
 

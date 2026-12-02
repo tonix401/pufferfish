@@ -6,6 +6,7 @@ import asyncio
 import functools
 import logging
 import time
+from contextlib import asynccontextmanager, suppress
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
@@ -17,8 +18,8 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl, BaseModel
 from starlette.applications import Starlette
 
-from . import (__version__, audit, auth, db, documents, errors, feed, fileapi, items, jobs, messages, notes, processes,
-               schemas, search, spaces, usage)
+from . import (__version__, audit, auth, db, documents, errors, feed, fileapi, hookapi, items, jobs, messages, notes,
+               processes, schemas, search, spaces, triggers, usage)
 
 INSTRUCTIONS = """\
 pufferfish is a shared coordination server for agents. Every call is attributed to your agent
@@ -44,7 +45,9 @@ unique piece of text (old_str "" appends), note_move renames and fixes [[links]]
 Documents: space_create(type="document_list"), doc_add (small files; big ones are POSTed to /files), doc_read
 (text by page or query); search_items finds them by content; GET /files/<id> returns the file.
 Processes: space_create(type="process", definition=...), then process_start / process_status /
-process_advance / process_cancel. Steps are items: claim them like todos.
+process_advance / process_cancel. Steps are items: claim them like todos. Steps can have when (branch on inputs
+or an earlier step's result), retries and approval (a human decides: process_pending, process_decide).
+Triggers start runs by themselves: trigger_create (schedule, webhook or event), trigger_list, trigger_set, trigger_fire.
 Jobs: job_start in a list with item_type "job", job_heartbeat to stay alive, job_finish.
 usage_report: tell the dashboard how many tokens/how much money a session used.
 Admins: audit_query searches the audit log.
@@ -464,18 +467,67 @@ def build_server(
         return await store.run(processes.status, _caller(), run)
 
     @tool
-    async def process_advance(run: int, step: str, status: str = "done", note: str | None = None) -> dict[str, Any]:
-        """Finish a step of a run: status done | failed | cancelled, with an optional note.
+    async def process_advance(
+        run: int, step: str, status: str = "done", note: str | None = None, result: str | None = None,
+    ) -> dict[str, Any]:
+        """Finish a step of a run: status done | failed | cancelled, with an optional note and result.
 
         Releases your lease on the step if you hold one. Dependent steps unblock automatically; the
-        run becomes done when all steps are done, failed when any step fails.
+        run becomes done when all steps are done, failed when any step fails (after its retries). result is a
+        short outcome that later steps can branch on with `when`.
         """
-        return await write(processes.advance, _caller("write"), run, step, status=status, note=note)
+        return await write(processes.advance, _caller("write"), run, step, status=status, note=note, result=result)
+
+    @tool
+    async def process_pending(space: str | None = None) -> dict[str, Any]:
+        """Approval steps waiting for a human decision, in runs you can see: run, step, what it is about, since when."""
+        agent = _caller()
+        return {"pending": await store.run(processes.pending, agent, space)}
+
+    @tool
+    async def process_decide(run: int, step: str, decision: str, comment: str | None = None) -> dict[str, Any]:
+        """Approve or reject an approval step (decision: approve | reject). Needs the approve scope, which an agent
+        only has when the user gave it on purpose: relay the user's decision, never decide on your own."""
+        return await write(processes.decide, _caller("approve"), run, step, decision, comment=comment)
 
     @tool
     async def process_cancel(run: int) -> dict[str, Any]:
         """Cancel a run: all unfinished steps and the run become cancelled."""
         return await write(processes.cancel, _caller("write"), run)
+
+    @tool
+    async def trigger_create(
+        space: str, name: str, kind: str, config: dict[str, Any] | None = None, title: str | None = None,
+        inputs: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Start runs of the process "#space" automatically. kind and config:
+        schedule {"cron": "0 7 * * *", "tz": "Europe/Berlin"} or {"every_seconds": 3600};
+        webhook {} (the result has a token, shown once; POST /hooks/<id> with it; the JSON body becomes input payload);
+        event {"space": "#inbox", "actions": ["item.create"]} (a run per matching event in that space).
+        title may use {name} {date} {time} and scalar inputs. Runs act with your authority, so keep your write access.
+        """
+        return await write(triggers.create, _caller("write"), space, name, kind, config, title=title, inputs=inputs)
+
+    @tool
+    async def trigger_list(space: str | None = None) -> dict[str, Any]:
+        """Triggers on the processes you can see: kind, config, enabled, next_due, last run, last_error. No secrets."""
+        agent = _caller()
+        return {"triggers": await store.run(triggers.list_for, agent, space)}
+
+    @tool
+    async def trigger_set(name: str, enabled: bool) -> dict[str, Any]:
+        """Pause (enabled=false) or resume a trigger. Resuming does not catch up on what was missed."""
+        return await write(triggers.set_enabled, _caller("write"), name, enabled)
+
+    @tool
+    async def trigger_delete(name: str) -> dict[str, Any]:
+        """Delete a trigger (its past runs stay)."""
+        return await write(triggers.delete, _caller("write"), name)
+
+    @tool
+    async def trigger_fire(name: str, inputs: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Start a run from a trigger now (to test it), as yourself. inputs are added to the trigger's inputs."""
+        return await write(triggers.fire_now, _caller("write"), name, inputs)
 
     @tool
     async def job_start(
@@ -555,7 +607,8 @@ def build_server(
 
 def build_app(
     store: db.Store, *, public_url: str, allowed_hosts: list[str] | None = None, verifier: Any = None,
-    issuer_url: str | None = None, ui: Any = None, notes_space: str = "knowledge",
+    issuer_url: str | None = None, ui: Any = None, notes_space: str = "knowledge", scheduler: bool = True,
+    scheduler_interval: float = triggers.TICK_SECONDS,
 ) -> Starlette:
     """ui: a pufferfish.ui.UiConfig to serve the read-only dashboard under /ui."""
     netloc = urlsplit(public_url).netloc
@@ -565,6 +618,22 @@ def build_app(
                        notes_space=notes_space).streamable_http_app(
         transport_security=security)
     app.router.routes[0:0] = fileapi.routes(store, verifier or auth.ApiKeyVerifier(store))
+    app.router.routes[0:0] = hookapi.routes(store)
+    if scheduler:
+        inner = app.router.lifespan_context
+
+        @asynccontextmanager
+        async def lifespan(a: Any) -> Any:
+            async with inner(a):
+                task = asyncio.create_task(triggers.scheduler(store, scheduler_interval))
+                try:
+                    yield
+                finally:
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+
+        app.router.lifespan_context = lifespan
     if ui is not None:
         from . import ui as dashboard
 

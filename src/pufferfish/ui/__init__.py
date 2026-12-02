@@ -21,7 +21,7 @@ from starlette.routing import Route
 
 from urllib.parse import urlsplit
 
-from .. import audit, db, documents, errors, fileapi, items, messages, notes, search, spaces
+from .. import audit, db, documents, errors, fileapi, items, messages, notes, processes, search, spaces, triggers
 from ..auth import Agent
 from . import queries
 from .session import LOGIN_COOKIE, LOGIN_TTL, SESSION_COOKIE, Oidc, UiConfig, sign, unsign
@@ -315,6 +315,10 @@ def routes(store: db.Store, cfg: UiConfig, public_url: str) -> list[Route]:
         return messages.post(store.conn, who, _label(request.path_params["id"]), str(p.get("text") or ""),
                              reply_to=_opt_int(p, "reply_to"))
 
+    def run_decide(request: Request, who: Agent, p: dict[str, Any]) -> dict[str, Any]:
+        return processes.decide(store.conn, who, request.path_params["id"], str(p.get("step") or ""),
+                                str(p.get("decision") or ""), comment=str(p["comment"]) if p.get("comment") else None)
+
     def note_tree(request: Request) -> dict[str, Any]:
         return queries.note_tree(store.conn, request.query_params.get("space") or None)
 
@@ -379,6 +383,8 @@ def routes(store: db.Store, cfg: UiConfig, public_url: str) -> list[Route]:
         Route("/ui/api/search", api(find)),
         Route("/ui/api/graph", api(lambda r: search.graph(c(), None, r.query_params.get("space") or None))),
         Route("/ui/api/processes", api(lambda r: queries.processes(c()))),
+        Route("/ui/api/approvals", api(lambda r: processes.pending(c()))),
+        Route("/ui/api/runs/{id:int}/decide", writer(run_decide), methods=["POST"]),
         Route("/ui/api/runs/{id:int}", api(lambda r: queries.run_detail(c(), r.path_params["id"]))),
         Route("/ui/api/jobs", api(lambda r: queries.jobs(c()))),
         Route("/ui/api/agents", api(lambda r: queries.agents(c()))),
