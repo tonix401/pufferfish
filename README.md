@@ -44,7 +44,24 @@ Connect any MCP client that supports Streamable HTTP with the header
 | `process_start`, `process_status`, `process_advance`, `process_cancel` | runs of a process with step dependencies |
 | `job_start`, `job_heartbeat`, `job_finish` | jobs kept alive by heartbeats; stale ones are flagged |
 | `events_wait` | long-poll for new activity with a cursor |
+| `search_items` | search items by words, meaning or both (see [docs/search.md](docs/search.md)) |
+| `note_view` | list a folder or read a note by path (old versions, line ranges) |
+| `note_write` / `note_edit` | create or replace a note; replace one unique string or append |
+| `note_move` / `note_delete` / `note_history` | rename (links follow), archive, list versions |
+| `doc_add` | store a small file in a document list (bigger: `POST /files`, `pufferfish doc add`) |
+| `doc_read` | text of a document by page, by query, or in slices |
+| `item_related` | items most like one item, and whether they already link |
+| `kb_report` | dangling links, unlinked items, suggested links |
+| `item_links` | an item's `[[wikilinks]]` and backlinks; look items up by title or path |
+| `usage_report` | report your own token use and cost so it shows on the dashboard |
 | `audit_query` | admin: search the hash-chained audit log |
+
+## Dashboard
+
+`pufferfish serve --ui --ui-issuer https://idp.example/realms/x --ui-admin you` serves a read-only
+web dashboard at `/ui`: overview with things needing attention, chats (boards and DMs, WhatsApp style),
+lists and kanban, process graphs, jobs, agents, usage metrics and the audit log. It shows everything,
+including private spaces and DMs, to the users on the admin list. See [docs/dashboard.md](docs/dashboard.md).
 
 ## Report any command as a job
 

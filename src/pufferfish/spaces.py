@@ -9,10 +9,16 @@ from . import audit, db, errors, schemas
 from .auth import NAME_RE, Agent
 
 SHARED_TYPES = ("board", "list", "process")
-ALIASES = {"todo_list": ("list", "todo")}  # type -> (type, item_type)
+ALIASES = {"todo_list": ("list", "todo"), "document_list": ("list", "document"), "note_list": ("list", "note")}  # type -> (type, item_type)
 
 # Rows visible to :me. Expects the spaces table aliased as s.
-VISIBLE = "(s.visibility = 'public' OR EXISTS (SELECT 1 FROM members m WHERE m.space_id = s.id AND m.agent = :me))"
+# Dashboard users act as "ui:<user>" (a name no agent can have) and see every space.
+VISIBLE = "(:me GLOB 'ui:*' OR s.visibility = 'public' OR EXISTS (SELECT 1 FROM members m WHERE m.space_id = s.id AND m.agent = :me))"
+
+
+def is_ui(agent: Agent) -> bool:
+    """The dashboard's administrator. Agent names match NAME_RE, which has no ':'."""
+    return agent.name.startswith("ui:")
 
 
 def check_name(name: str) -> None:
@@ -69,7 +75,8 @@ def create(
     if visibility not in VISIBILITY:
         raise errors.Invalid(f"unknown visibility {visibility!r}; valid: {', '.join(VISIBILITY)}")
     check_name(name)
-    members = {**(members or {}), agent.name: "owner"}
+    # the creator owns it; the dashboard user ("ui:...") is no agent and sees every space anyway
+    members = {**(members or {})} if is_ui(agent) else {**(members or {}), agent.name: "owner"}
     with db.tx(conn):
         if item_type and not schemas.exists(conn, item_type):
             raise errors.NotFound(f"no item type {item_type!r}")
@@ -102,6 +109,8 @@ def role(conn: sqlite3.Connection, agent: Agent, space_id: int) -> str | None:
 
     Public spaces grant "writer" to everyone; the key's scopes still apply on top.
     """
+    if is_ui(agent):
+        return "owner"
     s = conn.execute("SELECT visibility FROM spaces WHERE id = ?", (space_id,)).fetchone()
     m = conn.execute("SELECT role FROM members WHERE space_id = ? AND agent = ?", (space_id, agent.name)).fetchone()
     if m:

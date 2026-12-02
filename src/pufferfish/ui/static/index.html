@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pufferfish</title>
+<link rel="stylesheet" href="/ui/style.css">
+</head>
+<body>
+<header id="top">
+  <button id="menu" aria-label="Menu">☰</button>
+  <a class="brand" href="#/overview">🐡 pufferfish</a>
+  <span id="status" class="muted"></span>
+  <span class="grow"></span>
+  <input id="q" type="search" placeholder="Search  ( / )" aria-label="Search">
+  <span id="user" class="muted"></span>
+  <button id="theme" title="Toggle theme">◐</button>
+  <a href="/ui/logout" class="btn">Sign out</a>
+</header>
+<div id="layout">
+  <nav id="nav"></nav>
+  <main id="main"><p class="muted">Loading…</p></main>
+</div>
+<script src="/ui/app.js" defer></script>
+</body>
+</html>

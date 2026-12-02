@@ -201,3 +201,90 @@ inject "N new events for you" at the start of each turn.
 - M5 packaging (pyproject, Docker, CI), docs, OIDC verifier, audit query/export
 - v2 notes module (hash check + 3-way merge), web UI, rate limiting,
   encryption at rest
+
+## Dashboard and usage metrics
+
+See `docs/dashboard.md`. `pufferfish.ui` holds the login (`session.py`), the read-only queries (`queries.py`)
+and the routes (`__init__.py`); the page is `ui/static/`. Migration 6 adds `usage` (one row per tool call) and
+`usage_reports` (agent-reported tokens and cost).
+
+## Search, links and graph
+
+Built after v0.1 (the "notes/vault module" idea from v2, without merge handling). Details for users: `docs/search.md`.
+
+- **Derived index, no write-path hooks.** `search.sync` compares `items.version` with `item_index` and (re)indexes
+  what differs: FTS5 row (rowid = item id), link targets, lookup keys, and an optional vector. The server calls it
+  after every write and at start; `search`/`links`/`graph` call it first, so results are never stale and an index
+  can be dropped without loss (`reindex --full`). Jobs and process steps are skipped (heartbeats bump versions).
+- **Links resolve at read time**, not at write time, so a link to a note created later starts working and a
+  renamed target breaks it, as in Obsidian. Resolution is applied under the caller's visibility, so links never
+  reveal private items.
+- **Optional embedder, no hard dependency.** `embed.Embedder` is a two-member protocol; model2vec is the built-in
+  implementation behind the `semantic` extra. Vectors are float32 blobs and scored by brute force in Python
+  (about 10 microseconds per 256-dimension vector), which is enough up to tens of thousands of items. A vector
+  index would be the next step beyond that.
+- **Hybrid = weighted sum of min-max normalised BM25 and cosine scores** (alpha 0.6); RRF (k = 60) is the
+  alternative. Chosen with `scripts/eval_search.py` on 71 questions: weighted beat RRF with all three embedders.
+  Cosine hits under the model's floor (0.2 for model2vec) are dropped.
+- **Vectors per chunk, not per item.** Chunks start with the title (contextual chunks); an item scores as its best
+  chunk, and that chunk is the snippet. Related items/suggestions use the mean chunk vector with the corpus mean
+  removed.
+- **Link expansion** is personalized PageRank (damping 0.5) from the five best hits over the undirected link graph,
+  blended into the fused score. It did not change results on the single-answer test set, so it is opt-in.
+- **Not done:** cross-encoder reranking, LLM-written chunk contexts (agents can add a `summary`/`context` field to a note themselves; it is indexed like any text), notes-specific write tools (hash check + 3-way merge for syncing files), headings/blocks as link
+  targets (the `#heading` part is parsed and ignored), semantic search over messages.
+
+## Documents
+
+Files in lists, searchable by content. User docs: `docs/documents.md`.
+
+- **A document is an item** of the built-in type `document` in a `document_list`, so it gets lists, ACLs (private
+  lists), history, audit, search, links, graph and the dashboard for free. The file is on disk
+  (`files/<sha256[:2]>/<sha256>`, written atomically, deduplicated), not in SQLite: the database stays small and
+  files stream out with `FileResponse`.
+- **Text outside the body.** Extracted text lives in `doc_text`; `search.text_for` appends it to the body text when
+  indexing. Listings and `item_get` stay small, and the index can be rebuilt from `doc_text` (the source) at any time.
+- **Extraction is best effort and never blocks storing.** PDF via optional `pypdf`; DOCX/PPTX via zipfile + ElementTree
+  (entity declarations and oversized parts refused); a status on the item says what happened. No OCR.
+- **Uploads bypass MCP.** Megabytes of base64 do not belong in tool calls: a raw-body `POST /files` with the same
+  bearer key (size checked while streaming), a CLI on top of it, and a small-file tool for agents without a shell.
+  Reading and parsing happen outside the database lock.
+- **Integrity of the item vs the file:** `item_create` is refused in document lists and the fields describing the
+  file cannot be updated, so an item always matches a stored file (an orphan file after a failed insert is possible
+  and harmless).
+- **The dashboard's first write**, kept narrow: session + CSRF header + same-origin `Origin`, actor `ui:<user>`.
+  Files are served sandboxed (`CSP: sandbox`), `nosniff`, only PDF/plain text inline.
+- **Not done:** OCR, deleting documents (like items, they are archived with the list), per-page search hits in
+  results (`doc_read(query=)` finds the page), versions of a re-uploaded file, quotas, virus scanning.
+
+## Notes and editing
+
+Goal: pufferfish can replace a Markdown vault as the knowledge base agents and the user share. User docs:
+`docs/notes.md`. Research behind the choices: the vault note "Data Models for Agent Knowledge".
+
+- **Files, not records.** A note is `{path, title, content}`, with the whole Markdown (frontmatter included) in
+  content. Agents are trained on file tools; Anthropic's memory tool is a directory of files with view / create /
+  str_replace / insert / delete / rename; Claude Code navigates by path and folder names. So the note tools copy
+  that shape instead of exposing ids and JSON bodies. Considered and not built: a fact/entity graph (MCP
+  memory server, Mem0, Zep/Graphiti). Those need an LLM in the write path to extract facts, which pufferfish does
+  not have and should not hide. Wikilinks give a graph the author controls.
+- **Cheap, safe edits.** `note_edit` is a unique-match replace, as in str_replace editors: no version is needed,
+  because a stale old_str simply does not match. A full rewrite needs expected_version. Appending is `old_str=""`.
+  With the median note at 4 KB and the busiest log at 14 KB, an append cost a read plus a resend of the
+  whole note before; now it costs the line.
+- **History with content.** The audit log said that a body changed, not what it was. Migration 10 keeps every
+  replaced state (`item_revisions`, written in `_commit`, so it covers every item type). Restore writes a new version.
+  Migration 11 stores the states as reverse deltas (`revisions.py`): the current body stays whole in `items`, each
+  older version is a line-level delta from the next newer one, and every 32nd version (or any delta that would not
+  be smaller) is a whole zlib copy, so rebuilding takes at most 32 steps. Pre-delta rows stay `full`; a missing
+  version in a chain is reported, never guessed. Jobs are not versioned (their heartbeats would fill the table).
+  This replaces what git gave the vault.
+- **Delete = archive** (status `archived`): hidden from note listings and from search (`search._visible`),
+  restorable. Listing by path uses an expression index on `json_extract(body, '$.path')`.
+- **Moves fix links** in other notes of the same list (code spans untouched), as Obsidian does. The index then
+  resolves the new links at read time as before.
+- **Import/export over MCP** (`notesclient.py`), as an upsert with versions. This is the migration path from a vault
+  and the way back (plain files for git or Obsidian). It is lossless on the 111-note test vault.
+- **The dashboard writes** as `ui:<user>`, a name agents cannot have (NAME_RE; JWT names are now checked too). One
+  `writer()` wrapper handles the guard (session, CSRF header, Origin), JSON in and out, and the index update. It calls
+  the same core functions as the tools. `spaces.VISIBLE` and `spaces.role` treat `ui:` as an owner of everything.

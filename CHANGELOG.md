@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+- **Notes (knowledge base):** `note_list` spaces with Markdown notes addressed by path; tools `note_view` (folder
+  listing / content / line range / old version, suggestions for wrong paths), `note_write` (create; replace with
+  `expected_version`), `note_edit` (unique str_replace, append), `note_move` (rewrites `[[links]]`), `note_delete`
+  (archive, restorable), `note_history`; `pufferfish notes import|export` (lossless round trip). Built-in `note` type.
+  See `docs/notes.md`.
+- **Versions:** every earlier state of an item is kept (migration 10, `item_revisions`); restore writes a new version.
+  Since migration 11 the history is stored as reverse deltas (a whole zlib copy every 32 versions, line-level
+  deltas between), so editing a large note repeatedly no longer stores a full copy per edit. Existing rows are kept
+  as they were (`kind = full`). Jobs are not versioned.
+  Archived items (status `archived`) are left out of search.
+- **Dashboard can write:** notes page and editor, item forms from JSON schemas, versions with diffs and restore,
+  new lists/boards, archive, board composer, upload into any document list. CSRF + origin checked; acts as
+  `ui:<user>`. JWT agents with names outside `[a-z0-9_-]` are now refused.
+- **Documents:** store PDF, DOCX, PPTX, Markdown, text and any other file (`document_list` spaces). Text is
+  extracted (PDF via the optional `documents` extra, Office files with the standard library) and searched like
+  notes (words, meaning, `[[wikilinks]]` in Markdown). Upload: dashboard *Upload* page (the dashboard's first write,
+  CSRF- and origin-checked), `POST /files`, `pufferfish doc add`, tool `doc_add`; read: `doc_read` (page, query,
+  slices), `GET /files/<id>`, `pufferfish doc get`. Files are stored on disk by hash (back up `files/` with the
+  database). See `docs/documents.md`.
+- **Search and links:** `search_items` (text via FTS5/BM25, semantic via embeddings, or hybrid), `item_links`
+  (wikilinks and backlinks, lookup by title or path), `pufferfish reindex`, `--embedder` (optional `semantic`
+  extra, model2vec static models; the Docker image bundles one). The index is derived from the items and
+  self-healing. Dashboard: search page, links and backlinks on item pages, knowledge graph. See `docs/search.md`.
+- **Search quality:** vectors per chunk (an item is scored by its best passage) with the title in every chunk;
+  weighted score fusion as the default (RRF still available; measured better with all three embedders tried);
+  optional link-graph expansion (`expand`, personalized PageRank); `transformers:` embedder (extra `transformer`);
+  `item_related` and `kb_report` tools (related items, dangling links, unlinked items, suggested links) with
+  matching dashboard sections; `--fusion/--alpha/--expand`; `scripts/eval_search.py` to measure on your own notes.
+  Migration 8 replaces the per-item vectors; they are rebuilt at the next start.
+- **Dashboard:** read-only web UI at `/ui` (`--ui`). OIDC login (authorization code + PKCE, signed session
+  cookie, admin allow-list), strict CSP, no build step. Pages: overview, chats (WhatsApp-style, read receipts,
+  private spaces and DMs included), lists with kanban, items with history, process step graphs, jobs, agents,
+  usage, audit log (filters, chain verification, JSONL download), item types, spaces.
+- **Usage metrics:** one row per tool call (agent, tool, ok, duration), pruned after 180 days, kept out of the
+  audit chain. New `usage_report` tool for agent-reported tokens and cost.
+- **OIDC:** the protected-resource metadata now names the OIDC issuer as authorization server, so MCP clients
+  can log in at the identity provider.
+
 ## 0.1.0 (2026-12-01)
 
 First release.

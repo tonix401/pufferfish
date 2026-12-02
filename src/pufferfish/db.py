@@ -112,6 +112,118 @@ MIGRATIONS: list[str] = [
     ALTER TABLE spaces ADD COLUMN config TEXT;
     CREATE INDEX items_parent ON items (parent_id) WHERE parent_id IS NOT NULL;
     """,
+    # 6: usage metrics (one row per tool call, kept out of the audit chain) and agent-reported LLM usage
+    """
+    CREATE TABLE usage (
+        id     INTEGER PRIMARY KEY,
+        ts     TEXT NOT NULL,
+        agent  TEXT NOT NULL,
+        tool   TEXT NOT NULL,
+        ok     INTEGER NOT NULL,
+        ms     INTEGER NOT NULL
+    );
+    CREATE INDEX usage_ts ON usage (ts);
+    CREATE INDEX usage_agent ON usage (agent, ts);
+
+    CREATE TABLE usage_reports (
+        id             INTEGER PRIMARY KEY,
+        ts             TEXT NOT NULL,
+        agent          TEXT NOT NULL,
+        model          TEXT NOT NULL,
+        input_tokens   INTEGER NOT NULL DEFAULT 0,
+        output_tokens  INTEGER NOT NULL DEFAULT 0,
+        cost_usd       REAL,
+        session        TEXT,
+        note           TEXT
+    );
+    CREATE INDEX usage_reports_ts ON usage_reports (ts);
+    """,
+    # 7: search index over items (rebuilt from items at any time by search.sync): full text, wikilinks, vectors
+    """
+    CREATE TABLE item_index (
+        item_id  INTEGER PRIMARY KEY REFERENCES items(id),
+        version  INTEGER NOT NULL
+    );
+
+    CREATE VIRTUAL TABLE item_fts USING fts5(title, text, tokenize = 'porter unicode61 remove_diacritics 2');
+
+    CREATE TABLE item_keys (
+        item_id  INTEGER NOT NULL REFERENCES items(id),
+        key      TEXT NOT NULL,
+        rank     INTEGER NOT NULL,
+        PRIMARY KEY (item_id, key)
+    );
+    CREATE INDEX item_keys_key ON item_keys (key);
+
+    CREATE TABLE item_links (
+        src_id  INTEGER NOT NULL REFERENCES items(id),
+        target  TEXT NOT NULL,
+        key     TEXT NOT NULL,
+        PRIMARY KEY (src_id, target)
+    );
+    CREATE INDEX item_links_key ON item_links (key);
+
+    CREATE TABLE item_vec (
+        item_id  INTEGER PRIMARY KEY REFERENCES items(id),
+        version  INTEGER NOT NULL,
+        model    TEXT NOT NULL,
+        vec      BLOB NOT NULL
+    );
+    """,
+    # 8: vectors per chunk (a document is scored by its best chunk) instead of one per item
+    """
+    DROP TABLE item_vec;
+
+    CREATE TABLE item_chunks (
+        item_id   INTEGER NOT NULL REFERENCES items(id),
+        model     TEXT NOT NULL,
+        chunk_no  INTEGER NOT NULL,
+        version   INTEGER NOT NULL,
+        vec       BLOB NOT NULL,
+        PRIMARY KEY (item_id, model, chunk_no)
+    );
+    CREATE INDEX item_chunks_model ON item_chunks (model);
+    """,
+    # 9: extracted text of documents (files live on disk, see documents.py); source data, not part of the index
+    """
+    CREATE TABLE doc_text (
+        item_id  INTEGER PRIMARY KEY REFERENCES items(id),
+        text     TEXT NOT NULL,
+        pages    INTEGER
+    );
+    """,
+    # 10: every earlier state of an item (history with contents, restore); notes are addressed by path
+    """
+    CREATE TABLE item_revisions (
+        item_id   INTEGER NOT NULL REFERENCES items(id),
+        version   INTEGER NOT NULL,
+        body      TEXT NOT NULL,
+        status    TEXT,
+        assignee  TEXT,
+        agent     TEXT NOT NULL,             -- who wrote this version
+        ts        TEXT NOT NULL,             -- when this version was written
+        PRIMARY KEY (item_id, version)
+    );
+    CREATE INDEX items_path ON items (space_id, json_extract(body, '$.path'));
+    """,
+    # 11: history as reverse deltas (see revisions.py); rows written so far stay whole ("full")
+    """
+    CREATE TABLE item_revisions_new (
+        item_id   INTEGER NOT NULL REFERENCES items(id),
+        version   INTEGER NOT NULL,
+        kind      TEXT NOT NULL,             -- full | zfull | delta
+        data      BLOB NOT NULL,             -- the body, zlib(body), or zlib(delta from version + 1)
+        status    TEXT,
+        assignee  TEXT,
+        agent     TEXT NOT NULL,
+        ts        TEXT NOT NULL,
+        PRIMARY KEY (item_id, version)
+    );
+    INSERT INTO item_revisions_new (item_id, version, kind, data, status, assignee, agent, ts)
+        SELECT item_id, version, 'full', body, status, assignee, agent, ts FROM item_revisions;
+    DROP TABLE item_revisions;
+    ALTER TABLE item_revisions_new RENAME TO item_revisions;
+    """,
 ]
 
 
@@ -154,9 +266,11 @@ class Store:
     SQLite allows one writer at a time anyway; a single connection keeps transactions simple.
     """
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, embedder: Any = None):
         self.path = Path(path)
         self.conn = connect(self.path)
+        self.embedder = embedder  # an embed.Embedder for semantic search, or None
+        self.files_dir = self.path.parent / "files"  # uploaded documents (see documents.py)
         self._lock = threading.Lock()
 
     def _locked(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:

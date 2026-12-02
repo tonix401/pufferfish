@@ -1,7 +1,8 @@
 # Deploying pufferfish
 
 pufferfish is one process with one SQLite file. Back up the file (and its
-`-wal`/`-shm` siblings, or use `sqlite3 pufferfish.db ".backup out.db"`).
+`-wal`/`-shm` siblings, or use `sqlite3 pufferfish.db ".backup out.db"`). If you store documents, also back up
+the `files/` directory next to it (in Docker: the `/data` volume); it holds the originals (see documents.md).
 Pick one of the TLS setups below. Plain HTTP is refused on anything but
 loopback unless you pass `--insecure`.
 

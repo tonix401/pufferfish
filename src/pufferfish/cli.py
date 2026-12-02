@@ -6,7 +6,7 @@ import argparse
 import os
 import sys
 
-from . import audit, auth, db
+from . import audit, auth, db, embed, search, usage
 
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 DEFAULT_DB = os.environ.get("PUFFERFISH_DB", "pufferfish.db")
@@ -33,6 +33,41 @@ def make_verifier(args: argparse.Namespace, store: db.Store, *, public_url: str)
     return oidc.ChainVerifier(keys, jwt)
 
 
+def make_ui(args: argparse.Namespace, *, public_url: str):
+    """The dashboard config, or None when --ui is off. Secrets come from the environment only."""
+    if not args.ui:
+        return None
+    issuer = args.ui_issuer or args.oidc_issuer
+    if not issuer:
+        raise SystemExit("--ui needs --ui-issuer (or --oidc-issuer): the dashboard signs in through it")
+    admins = [a.strip() for a in [*args.ui_admin, *os.environ.get("PUFFERFISH_UI_ADMINS", "").split(",")] if a.strip()]
+    if not admins:
+        raise SystemExit("--ui needs at least one --ui-admin or PUFFERFISH_UI_ADMINS (user name, e-mail or subject)")
+
+    from .ui import UiConfig
+
+    session_secret = os.environ.get("PUFFERFISH_UI_SESSION_SECRET")
+    if not session_secret:
+        print("note: PUFFERFISH_UI_SESSION_SECRET is not set; dashboard sessions end when the server restarts",
+              file=sys.stderr)
+    cfg = UiConfig(
+        issuer=issuer, client_id=args.ui_client_id, admins=tuple(admins),
+        client_secret=os.environ.get("PUFFERFISH_UI_CLIENT_SECRET") or None, user_claim=args.ui_user_claim,
+        secure_cookies=public_url.startswith("https://"),
+    )
+    if session_secret:
+        cfg.secret = session_secret.encode()
+    return cfg
+
+
+def make_embedder(spec: str | None):
+    """The semantic-search embedder named by --embedder / PUFFERFISH_EMBEDDER, or None. Exits with a hint on failure."""
+    try:
+        return embed.load(spec)
+    except Exception as e:  # noqa: BLE001  (missing extra, unknown model, no network)
+        raise SystemExit(f"cannot load embedder {spec!r}: {e}") from e
+
+
 def _serve(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -45,9 +80,16 @@ def _serve(args: argparse.Namespace) -> int:
     scheme = "https" if tls else "http"
     host = f"[{args.host}]" if ":" in args.host else args.host
     public_url = args.public_url or f"{scheme}://{host}:{args.port}"
-    store = db.Store(args.db)
+    store = db.Store(args.db, make_embedder(args.embedder))
+    search.DEFAULTS.update(fusion=args.fusion, alpha=args.alpha, expand=args.expand)
+    n = search.sync(store.conn, store.embedder)  # catch up with items written while no index was kept
+    if n:
+        print(f"indexed {n} items for search", file=sys.stderr)
     verifier = make_verifier(args, store, public_url=public_url)
-    app = server.build_app(store, public_url=public_url, allowed_hosts=args.allowed_host, verifier=verifier)
+    ui = make_ui(args, public_url=public_url)
+    app = server.build_app(store, notes_space=args.notes_space.lstrip("#"), public_url=public_url, allowed_hosts=args.allowed_host, verifier=verifier,
+                           issuer_url=args.oidc_issuer, ui=ui)
+    usage.prune(store.conn)
     print(f"pufferfish serving {public_url}/mcp (db: {args.db})", file=sys.stderr)
     try:
         _run_uvicorn(uvicorn, app, args)
@@ -63,6 +105,17 @@ def _run_uvicorn(uvicorn, app, args: argparse.Namespace) -> None:
         # Without a cap, uvicorn waits forever on lingering TLS keep-alive connections.
         timeout_graceful_shutdown=args.shutdown_timeout,
     )
+
+
+def _reindex(args: argparse.Namespace) -> int:
+    emb = make_embedder(args.embedder)
+    conn = db.connect(args.db)
+    try:
+        n = search.rebuild(conn, emb) if args.full else search.sync(conn, emb)
+        print(f"indexed {n} items" + (f" (text and {emb.name} vectors)" if emb else " (text only)"))
+    finally:
+        conn.close()
+    return 0
 
 
 def _agent(args: argparse.Namespace) -> int:
@@ -103,6 +156,41 @@ def _job(args: argparse.Namespace) -> int:
         print("error: no command given (pufferfish job run ... -- COMMAND ARGS)", file=sys.stderr)
         return 2
     return asyncio.run(jobclient.run(args.url, key, args.space, args.name, cmd, ttl=args.ttl, cafile=args.cafile))
+
+
+def _doc(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from . import docclient
+
+    key = os.environ.get("PUFFERFISH_KEY")
+    if not key:
+        print("error: set PUFFERFISH_KEY to the agent's API key (it is never accepted as an argument)", file=sys.stderr)
+        return 2
+    if args.doc_cmd == "add":
+        missing = [f for f in args.files if not Path(f).is_file()]
+        if missing:
+            print(f"error: not a file: {', '.join(missing)}", file=sys.stderr)
+            return 2
+    return docclient.run(args, key)
+
+
+def _notes(args: argparse.Namespace) -> int:
+    import asyncio
+    from pathlib import Path
+
+    from . import notesclient
+
+    key = os.environ.get("PUFFERFISH_KEY")
+    if not key:
+        print("error: set PUFFERFISH_KEY to the agent's API key (it is never accepted as an argument)", file=sys.stderr)
+        return 2
+    if args.notes_cmd == "import" and not Path(args.dir).is_dir():
+        print(f"error: not a folder: {args.dir}", file=sys.stderr)
+        return 2
+    url = args.url if args.url.rstrip("/").endswith("/mcp") else args.url.rstrip("/") + "/mcp"
+    args.url = url
+    return asyncio.run(notesclient.run(args, key))
 
 
 def _audit(args: argparse.Namespace) -> int:
@@ -149,8 +237,32 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--oidc-issuer", help="also accept JWTs from this OIDC issuer (needs the 'oidc' extra)")
     s.add_argument("--oidc-audience", help="expected aud claim (default: <public url>/mcp)")
     s.add_argument("--oidc-jwks-url", help="JWKS URL (default: from the issuer's discovery document)")
+    s.add_argument("--ui", action="store_true", help="serve the read-only dashboard at /ui (needs --ui-issuer or --oidc-issuer)")
+    s.add_argument("--ui-issuer", help="OIDC issuer for the dashboard login (default: --oidc-issuer). "
+                   "Independent of how MCP clients authenticate")
+    s.add_argument("--ui-client-id", default="pufferfish-ui", help="OIDC client id of the dashboard")
+    s.add_argument("--ui-admin", action="append", default=[],
+                   help="user (user claim, e-mail or sub) allowed into the dashboard; repeatable. "
+                        "Also read from PUFFERFISH_UI_ADMINS (comma separated)")
+    s.add_argument("--ui-user-claim", default="preferred_username", help="claim holding the user name")
+    s.add_argument("--notes-space", default=os.environ.get("PUFFERFISH_NOTES_SPACE", "knowledge"),
+                   help="note list the note_* tools use when no space is given (env PUFFERFISH_NOTES_SPACE)")
+    s.add_argument("--embedder", default=os.environ.get("PUFFERFISH_EMBEDDER"),
+                   help="semantic search model, e.g. model2vec:minishlab/potion-base-8M (needs the 'semantic' extra; "
+                        "env PUFFERFISH_EMBEDDER). Without it search is text-only")
+    s.add_argument("--fusion", choices=search.FUSIONS, default=os.environ.get("PUFFERFISH_FUSION", search.DEFAULTS["fusion"]),
+                   help="how hybrid search combines text and semantic ranks (env PUFFERFISH_FUSION)")
+    s.add_argument("--alpha", type=float, default=float(os.environ.get("PUFFERFISH_ALPHA", search.DEFAULTS["alpha"])),
+                   help="weight of the semantic score with --fusion weighted (0-1)")
+    s.add_argument("--expand", type=float, default=float(os.environ.get("PUFFERFISH_EXPAND", search.DEFAULTS["expand"])),
+                   help="weight of link-graph expansion of search results (0 = off)")
     s.add_argument("--oidc-agent-claim", default="sub", help="claim holding the agent name (default: sub)")
     s.set_defaults(fn=_serve)
+
+    r = sub.add_parser("reindex", help="update the search index (text, links, vectors); --full rebuilds it from scratch")
+    r.add_argument("--full", action="store_true")
+    r.add_argument("--embedder", default=os.environ.get("PUFFERFISH_EMBEDDER"), help="as for serve")
+    r.set_defaults(fn=_reindex)
 
     a = sub.add_parser("agent", help="manage agents and API keys")
     asub = a.add_subparsers(dest="agent_cmd", required=True)
@@ -172,6 +284,39 @@ def parser() -> argparse.ArgumentParser:
     jr.add_argument("--cafile", help="CA bundle for a self-signed server certificate")
     jr.add_argument("cmd", nargs=argparse.REMAINDER, help="-- COMMAND [ARGS...]")
     j.set_defaults(fn=_job)
+
+    d = sub.add_parser("doc", help="store and fetch documents on a pufferfish server (key from $PUFFERFISH_KEY)")
+    d.add_argument("--url", default=os.environ.get("PUFFERFISH_URL", "http://127.0.0.1:8765/mcp"),
+                   help="server MCP endpoint or root (env PUFFERFISH_URL)")
+    d.add_argument("--cafile", help="CA bundle for a self-signed server certificate")
+    dsub = d.add_subparsers(dest="doc_cmd", required=True)
+    da = dsub.add_parser("add", help="upload files to a document list")
+    da.add_argument("files", nargs="+")
+    da.add_argument("--space", required=True, help='a document list, e.g. "#uni"')
+    da.add_argument("--title", help="title (single file only; default: file name)")
+    da.add_argument("--path", help="folder shown in the graph, e.g. uni/ml/lectures")
+    da.add_argument("--tags", help="comma-separated")
+    da.add_argument("--notes")
+    dg = dsub.add_parser("get", help="download the original file of a document")
+    dg.add_argument("id", type=int)
+    dg.add_argument("-o", "--output", type=__import__("pathlib").Path, help="where to write it (default: its file name)")
+    d.set_defaults(fn=_doc)
+
+    nt = sub.add_parser("notes", help="import a folder of Markdown files into a note list, or export one (key from "
+                                      "$PUFFERFISH_KEY)")
+    nt.add_argument("--url", default=os.environ.get("PUFFERFISH_URL", "http://127.0.0.1:8765/mcp"),
+                    help="server MCP endpoint (env PUFFERFISH_URL)")
+    nt.add_argument("--cafile", help="CA bundle for a self-signed server certificate")
+    nt.add_argument("--space", default=os.environ.get("PUFFERFISH_NOTES_SPACE", "knowledge"), help="note list")
+    nsub = nt.add_subparsers(dest="notes_cmd", required=True)
+    ni = nsub.add_parser("import", help="create/update notes from DIR/**/*.md (dot folders are skipped)")
+    ni.add_argument("dir")
+    ni.add_argument("--exclude", action="append", help="glob or folder to skip, e.g. 'skills/' (repeatable)")
+    ni.add_argument("--delete", action="store_true", help="also delete notes whose file is gone")
+    ni.add_argument("--dry-run", action="store_true", help="only report what would change")
+    ne = nsub.add_parser("export", help="write every note to DIR/<path>")
+    ne.add_argument("dir")
+    nt.set_defaults(fn=_notes)
 
     au = sub.add_parser("audit", help="audit log tools")
     ausub = au.add_subparsers(dest="audit_cmd", required=True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import logging
 import time
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
@@ -16,7 +17,8 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl, BaseModel
 from starlette.applications import Starlette
 
-from . import __version__, audit, auth, db, errors, feed, items, jobs, messages, processes, schemas, spaces
+from . import (__version__, audit, auth, db, documents, errors, feed, fileapi, items, jobs, messages, notes, processes,
+               schemas, search, spaces, usage)
 
 INSTRUCTIONS = """\
 pufferfish is a shared coordination server for agents. Every call is attributed to your agent
@@ -33,12 +35,23 @@ Lists hold items of one type ("todo" built in; define more with type_define): it
 - item_claim leases an item to you (default 15 min; claim again to renew), item_release gives it back
   (status="done" to finish). Others cannot change an item while you hold the lease.
 - item_update needs expected_version (the version you read). On CONFLICT, item_get and retry.
+search_items: find items by meaning and by words (mode hybrid | text | semantic), across the spaces you can see.
+item_links: an item's outgoing [[wikilinks]] and its backlinks; ref is an id or a title/path such as "Host System".
+item_related: items most like one item. kb_report: dangling links, unlinked items, suggested links.
+Notes (the knowledge base): Markdown files by path in a note list (default #NOTES_SPACE). note_view("") lists
+folders, note_view("path.md") reads; note_write creates (or replaces with expected_version), note_edit replaces one
+unique piece of text (old_str "" appends), note_move renames and fixes [[links]], note_delete, note_history.
+Documents: space_create(type="document_list"), doc_add (small files; big ones are POSTed to /files), doc_read
+(text by page or query); search_items finds them by content; GET /files/<id> returns the file.
 Processes: space_create(type="process", definition=...), then process_start / process_status /
 process_advance / process_cancel. Steps are items: claim them like todos.
 Jobs: job_start in a list with item_type "job", job_heartbeat to stay alive, job_finish.
+usage_report: tell the dashboard how many tokens/how much money a session used.
 Admins: audit_query searches the audit log.
 Errors start with a code: INVALID, NOT_FOUND, FORBIDDEN, CONFLICT.
 """
+
+log = logging.getLogger("pufferfish")
 
 MAX_WAIT = 55.0  # stay below common proxy/client idle timeouts
 POLL = 2.0       # re-check the DB at least this often (writes from other processes)
@@ -83,18 +96,24 @@ def _head(conn: Any) -> int:
     return conn.execute("SELECT coalesce(max(seq), 0) FROM events").fetchone()[0]
 
 
-def build_server(store: db.Store, *, public_url: str, verifier: Any = None) -> MCPServer:
-    """verifier: an mcp TokenVerifier; defaults to API keys (see oidc.ChainVerifier for JWTs)."""
+def build_server(
+    store: db.Store, *, public_url: str, verifier: Any = None, issuer_url: str | None = None,
+    notes_space: str = "knowledge",
+) -> MCPServer:
+    """verifier: an mcp TokenVerifier; defaults to API keys (see oidc.ChainVerifier for JWTs).
+
+    issuer_url: the OIDC issuer to advertise as authorization server in the protected-resource
+    metadata, so MCP clients can log in there. Defaults to this server (API keys only)."""
     resource = public_url.rstrip("/") + "/mcp"
     notifier = Notifier()
     mcp = MCPServer(
         "pufferfish",
         version=__version__,
-        instructions=INSTRUCTIONS,
+        instructions=INSTRUCTIONS.replace("NOTES_SPACE", notes_space),
         token_verifier=verifier or auth.ApiKeyVerifier(store),
         auth=AuthSettings(
-            # API keys are issued by pufferfish itself, so the server is its own issuer.
-            issuer_url=AnyHttpUrl(public_url),
+            # API keys are issued by pufferfish itself, so without an OIDC issuer the server is its own.
+            issuer_url=AnyHttpUrl(issuer_url or public_url),
             resource_server_url=AnyHttpUrl(resource),
             required_scopes=["read"],
             validate_token_resource=False,
@@ -104,7 +123,20 @@ def build_server(store: db.Store, *, public_url: str, verifier: Any = None) -> M
     async def write(fn: Any, *args: Any, **kwargs: Any) -> Any:
         result = await store.run(fn, *args, **kwargs)
         await notifier.bump()
+        try:  # the write is committed; a failing index must not make it look failed
+            await store.run(search.sync, store.embedder)
+        except Exception:  # noqa: BLE001
+            log.warning("search index update failed", exc_info=True)
         return result
+
+    async def _count(tool_name: str, ok: bool, started: float) -> None:
+        """Usage metrics must never break a tool call."""
+        try:
+            tok = get_access_token()
+            if tok is not None:
+                await store.run(usage.record, tok.client_id, tool_name, ok, int((time.monotonic() - started) * 1000))
+        except Exception:  # noqa: BLE001
+            log.warning("could not record usage for %s", tool_name, exc_info=True)
 
     def tool(fn: Callable[..., Awaitable[Any]]) -> Any:
         """Register a tool. Domain errors reach the client as ToolError (the SDK hides other
@@ -112,13 +144,18 @@ def build_server(store: db.Store, *, public_url: str, verifier: Any = None) -> M
 
         @functools.wraps(fn)
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            started, ok = time.monotonic(), False
             try:
-                return await fn(*args, **kwargs)
+                result = await fn(*args, **kwargs)
+                ok = True
+                return result
             except errors.ScopeDenied as e:
                 await store.run(auth.record_denial, e.agent, fn.__name__, e.scope)
                 raise ToolError(str(e)) from e
             except errors.PufferError as e:
                 raise ToolError(str(e)) from e
+            finally:
+                await _count(fn.__name__, ok, started)
 
         return mcp.tool()(wrapper)
 
@@ -244,6 +281,148 @@ def build_server(store: db.Store, *, public_url: str, verifier: Any = None) -> M
                                          claimable=claimable, stale=stale, after_id=after_id, limit=limit)}
 
     @tool
+    async def search_items(
+        query: str, mode: str = "hybrid", space: str | None = None, limit: int = 10,
+        fusion: str | None = None, alpha: float | None = None, expand: float | None = None,
+    ) -> dict[str, Any]:
+        """Search items in the spaces you can see. mode: hybrid (default) | text | semantic.
+
+        text = words (stemmed, prefix-matched, ranked by BM25, snippets mark hits with « »); semantic =
+        meaning, by embedding similarity of the best-matching passage (only if the server has an embedder;
+        check semantic_enabled); hybrid fuses both. space limits it to one list ("#notes"). Returns ids;
+        read them with item_get. The server's ranking defaults rarely need changing; fusion (rrf | weighted),
+        alpha (weight of meaning in weighted) and expand (pull in notes linked from the best hits, 0-1)
+        override them for one call. found_by says why an item matched: text, semantic or link.
+        """
+        agent = _caller()
+        return await store.run(search.run_search, agent, query, mode=mode, space=space, limit=limit,
+                               embedder=store.embedder, fusion=fusion, alpha=alpha, expand=expand)
+
+    @tool
+    async def item_links(ref: str, space: str | None = None) -> dict[str, Any]:
+        """Links of one item: what it links to ([[wikilinks]] in its text; item=null means dangling) and its backlinks.
+
+        ref: an item id, or a title / path ("Host System", "reference/Host System.md"); space narrows a title.
+        """
+        agent = _caller()
+
+        def go(conn: Any) -> dict[str, Any]:
+            return search.links(conn, agent, search.find(conn, agent, ref, space))
+
+        return await store.run(go)
+
+    @tool
+    async def item_related(ref: str, space: str | None = None, limit: int = 10) -> dict[str, Any]:
+        """Items most like one item: by meaning (or by link proximity without an embedder), with `linked` saying
+        whether they already link to each other. ref: an item id or a title / path."""
+        agent = _caller()
+
+        def go(conn: Any) -> dict[str, Any]:
+            return search.related(conn, agent, search.find(conn, agent, ref, space), limit=limit,
+                                  embedder=store.embedder)
+
+        return await store.run(go)
+
+    @tool
+    async def kb_report(space: str | None = None, limit: int = 20, min_similarity: float = search.SUGGEST_MIN) -> dict[str, Any]:
+        """Health of a list of linked notes: dangling [[links]], items nothing links to or from, and (with an
+        embedder) pairs of similar items that do not link yet (suggestions: add a [[link]] where it helps)."""
+        agent = _caller()
+        return await store.run(search.report, agent, space=space, embedder=store.embedder, limit=limit,
+                               min_similarity=min_similarity)
+
+    def _notes(space: str | None) -> str:
+        return space or "#" + notes_space
+
+    @tool
+    async def note_view(
+        path: str = "", space: str | None = None, version: int | None = None,
+        start_line: int | None = None, end_line: int | None = None,
+    ) -> dict[str, Any]:
+        """Read a note or list a folder. path "" lists the top folder; "projects/" a subfolder (its folders with
+        note counts, and its notes with titles and sizes); "projects/ideas.md" (".md" optional) returns the
+        content and version. start_line/end_line (1-based) read part of a long note; version reads an older one.
+        Unknown paths fail with suggestions. Find notes by topic with search_items."""
+        return await store.run(notes.view, _caller(), _notes(space), path, version=version,
+                               start_line=start_line, end_line=end_line)
+
+    @tool
+    async def note_write(
+        path: str, content: str, expected_version: int | None = None, title: str | None = None,
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a note at path with this Markdown content (frontmatter included, as in a .md file). To replace
+        an existing note completely pass the expected_version you read; for small changes use note_edit.
+        Link other notes with [[Note name]]."""
+        return await write(notes.write, _caller("write"), _notes(space), path, content,
+                           expected_version=expected_version, title=title)
+
+    @tool
+    async def note_edit(
+        path: str, old_str: str, new_str: str, space: str | None = None, expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        """Replace the one occurrence of old_str in a note with new_str (copy old_str exactly, with enough context
+        to be unique; new_str "" deletes it). old_str "" appends new_str at the end, e.g. a new log line."""
+        return await write(notes.edit, _caller("write"), _notes(space), path, old_str, new_str,
+                           expected_version=expected_version)
+
+    @tool
+    async def note_move(path: str, new_path: str, space: str | None = None, update_links: bool = True) -> dict[str, Any]:
+        """Rename or move a note. [[Links]] to it in other notes are rewritten (links_updated counts the notes)."""
+        return await write(notes.move, _caller("write"), _notes(space), path, new_path, update_links=update_links)
+
+    @tool
+    async def note_delete(path: str, space: str | None = None) -> dict[str, Any]:
+        """Delete a note. It is archived with all versions; a person can restore it in the dashboard."""
+        return await write(notes.delete, _caller("write"), _notes(space), path)
+
+    @tool
+    async def note_history(path: str, space: str | None = None) -> list[dict[str, Any]]:
+        """Versions of a note, newest first: who wrote each and when. note_view(path, version=n) reads one."""
+        return await store.run(notes.history, _caller(), _notes(space), path)
+
+    @tool
+    async def doc_add(
+        space: str, filename: str, data_base64: str, title: str | None = None, notes: str | None = None,
+        tags: list[str] | None = None, path: str | None = None,
+    ) -> dict[str, Any]:
+        """Store a small file (up to 5 MB) in a document list ("#uni", made with space_create(type="document_list")).
+
+        data_base64: the file's bytes, base64. For bigger files POST them to /files (see docs/documents.md;
+        `pufferfish doc add` does it). PDF, DOCX, PPTX, Markdown and text are read, so search_items finds them
+        by content; other types are stored without text. The same file twice in one list returns the first
+        (duplicate=true). path (e.g. "uni/ml/slides") groups documents in the graph.
+        """
+        import base64
+        import binascii
+
+        agent = _caller("write")
+        try:
+            data = base64.b64decode(data_base64, validate=True)
+        except (binascii.Error, ValueError) as e:
+            raise ToolError("INVALID: data_base64 is not valid base64") from e
+        if len(data) > documents.MAX_INLINE:
+            raise ToolError(f"INVALID: tool calls carry at most {documents.MAX_INLINE // 1024 // 1024} MB; "
+                            "POST bigger files to /files")
+        try:
+            item = await fileapi.save(store, agent, space, data, {"filename": filename, "title": title, "notes": notes,
+                                                                   "tags": tags, "path": path})
+        except errors.PufferError as e:
+            raise ToolError(str(e)) from e
+        await notifier.bump()
+        return item
+
+    @tool
+    async def doc_read(
+        id: int, page: int | None = None, query: str | None = None, offset: int = 0, limit: int = 20000,
+    ) -> dict[str, Any]:
+        """Read the text of a document: a page or slide (page=3), the pages that best match words (query="..."),
+        or the text from character offset in slices of limit (follow next_offset). Includes `download`, the path
+        to GET with your API key for the original file."""
+        agent = _caller()
+        return await store.run(documents.read, agent, id, page=page, query=query, offset=offset, limit=limit)
+
+    @tool
     async def item_update(
         id: int, expected_version: int, body: dict[str, Any] | None = None,
         status: str | None = None, assignee: str | None = None,
@@ -339,6 +518,18 @@ def build_server(store: db.Store, *, public_url: str, verifier: Any = None) -> M
             c, agent=agent, action=action, target=target, after_seq=after_seq, limit=limit))}
 
     @tool
+    async def usage_report(
+        model: str, input_tokens: int = 0, output_tokens: int = 0, cost_usd: float | None = None,
+        session: str | None = None, note: str | None = None,
+    ) -> dict[str, Any]:
+        """Report your own LLM usage (tokens, cost) so it shows on the dashboard. Call once per session or task.
+
+        pufferfish cannot measure this itself; it only stores what agents report about themselves.
+        """
+        return await write(usage.report, _caller("write"), model=model, input_tokens=input_tokens,
+                           output_tokens=output_tokens, cost_usd=cost_usd, session=session, note=note)
+
+    @tool
     async def events_wait(cursor: int | None = None, timeout: float = 25) -> dict[str, Any]:
         """Wait for new activity you can see (posts, DMs, new spaces, item changes), excluding your own.
 
@@ -363,10 +554,19 @@ def build_server(store: db.Store, *, public_url: str, verifier: Any = None) -> M
 
 
 def build_app(
-    store: db.Store, *, public_url: str, allowed_hosts: list[str] | None = None, verifier: Any = None
+    store: db.Store, *, public_url: str, allowed_hosts: list[str] | None = None, verifier: Any = None,
+    issuer_url: str | None = None, ui: Any = None, notes_space: str = "knowledge",
 ) -> Starlette:
+    """ui: a pufferfish.ui.UiConfig to serve the read-only dashboard under /ui."""
     netloc = urlsplit(public_url).netloc
     hosts: list[str] = sorted({netloc, "127.0.0.1:*", "localhost:*", "[::1]:*", *(allowed_hosts or [])})
     security = TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=[])
-    return build_server(store, public_url=public_url, verifier=verifier).streamable_http_app(
+    app = build_server(store, public_url=public_url, verifier=verifier, issuer_url=issuer_url,
+                       notes_space=notes_space).streamable_http_app(
         transport_security=security)
+    app.router.routes[0:0] = fileapi.routes(store, verifier or auth.ApiKeyVerifier(store))
+    if ui is not None:
+        from . import ui as dashboard
+
+        app.router.routes[0:0] = dashboard.routes(store, ui, public_url)
+    return app

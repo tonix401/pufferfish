@@ -39,6 +39,42 @@ BUILTIN: dict[str, dict[str, Any]] = {
 
 
 BUILTIN.update({
+    "note": {
+        "description": "A Markdown note addressed by its path (\"projects/pufferfish.md\"), like a file in an Obsidian "
+                       "vault. Frontmatter stays in content. Read and write with note_view / note_write / note_edit.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "minLength": 1, "maxLength": 500},
+                "title": {"type": "string", "minLength": 1, "maxLength": 500},
+                "content": {"type": "string", "maxLength": 500000},
+                "folder": {"type": "string", "maxLength": 500},
+            },
+            "required": ["path", "title", "content"],
+            "additionalProperties": False,
+        },
+    },
+    "document": {
+        "description": "A stored file (PDF, DOCX, PPTX, Markdown, text, ...) with searchable text; made by doc_add, "
+                       "the upload endpoint or the dashboard, never by item_create.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "minLength": 1, "maxLength": 500},
+                "filename": {"type": "string", "minLength": 1, "maxLength": 200},
+                "mime": {"type": "string", "maxLength": 200},
+                "size": {"type": "integer", "minimum": 0},
+                "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "pages": {"type": "integer", "minimum": 0},
+                "text_status": {"type": "string", "maxLength": 200},
+                "path": {"type": "string", "maxLength": 500},
+                "notes": {"type": "string", "maxLength": 16000},
+                "tags": {"type": "array", "items": {"type": "string", "maxLength": 64}, "maxItems": 20},
+            },
+            "required": ["title", "filename", "mime", "size", "sha256"],
+            "additionalProperties": False,
+        },
+    },
     "job": {
         "description": "A running or finished job (see job_start / job_heartbeat / job_finish).",
         "schema": {
@@ -148,7 +184,7 @@ def get(conn: sqlite3.Connection, name: str) -> dict[str, Any]:
 
 
 def list_types(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    custom = [_as_type(r) for r in conn.execute("SELECT * FROM types ORDER BY name")]
+    custom = [_as_type(r) for r in conn.execute("SELECT * FROM types ORDER BY name") if r["name"] not in BUILTIN]
     return [_builtin(n) for n in sorted(BUILTIN)] + custom
 
 

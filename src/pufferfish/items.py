@@ -11,10 +11,10 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from . import audit, db, errors, schemas, spaces
+from . import audit, db, errors, revisions as history, schemas, spaces
 from .auth import Agent
 
-STATUSES = ("open", "in_progress", "done", "cancelled", "blocked", "failed")
+STATUSES = ("open", "in_progress", "done", "cancelled", "blocked", "failed", "archived")  # archived: deleted, restorable
 FINISHED = ("done", "cancelled", "failed")
 OPEN_STATUSES = ("open", "in_progress")
 
@@ -134,6 +134,8 @@ def create(
         srow = _space_for_items(conn, agent, space)
         if srow["type"] == "process":
             raise errors.Invalid(f"{space} is a process; start runs with process_start")
+        if srow["item_type"] == "document":
+            raise errors.Invalid(f"{space} holds documents; add files with doc_add (or the upload endpoint)")
         spaces.require_write(conn, agent, srow["id"], space)
         iid = insert(conn, agent, srow, srow["item_type"], body, status=status, assignee=assignee, idem_key=idem_key)
         return as_item(_load(conn, agent, iid))
@@ -199,6 +201,8 @@ def _guard(row: sqlite3.Row, agent: Agent, expected_version: int | None, conn: s
         raise errors.Conflict(f"item {row['id']} is leased by {lease['owner']} until {lease['until']}")
 
 
+DOC_FIXED = ("filename", "mime", "size", "sha256", "pages", "text_status")  # describe the stored file
+
 STEP_FIXED = ("step", "title", "needs", "ttl_seconds")
 
 
@@ -226,6 +230,8 @@ def _commit(
     For process steps, cascade lets the engine react (unblock steps, derive the run status).
     """
     version = row["version"] + 1
+    if row["s_item_type"] != "job":  # keep the state this write replaces (every version, so deltas chain)
+        history.record(conn, row, fields.get("body", row["body"]), _last_writer(conn, row))
     sets = ", ".join(f"{k} = ?" for k in fields)
     cur = conn.execute(
         f"UPDATE items SET {sets}, version = ?, updated_at = ? WHERE id = ? AND version = ?",
@@ -243,6 +249,44 @@ def _commit(
     return as_item(_load(conn, agent, row["id"]))
 
 
+def _last_writer(conn: sqlite3.Connection, row: sqlite3.Row) -> str:
+    """Who wrote the item's current version (from the audit log; the creator for version 1)."""
+    if row["version"] == 1:
+        return row["created_by"]
+    ev = conn.execute(
+        "SELECT agent FROM events WHERE json_extract(payload, '$.item') = ? AND json_extract(payload, '$.version') = ?"
+        " ORDER BY seq DESC LIMIT 1", (row["id"], row["version"])).fetchone()
+    return ev["agent"] if ev else row["created_by"]
+
+
+def revisions(conn: sqlite3.Connection, agent: Agent | None, item_id: int) -> list[dict[str, Any]]:
+    """Every version of a visible item, newest first, with full bodies (the current one included)."""
+    row = conn.execute(f"{_SELECT} WHERE i.id = ?", (item_id,)).fetchone() if agent is None else _load(conn, agent, item_id)
+    if row is None:
+        raise errors.NotFound(f"no item {item_id}")
+    cur = {"version": row["version"], "body": json.loads(row["body"]), "status": row["status"],
+           "assignee": row["assignee"], "agent": _last_writer(conn, row), "ts": row["updated_at"], "current": True}
+    old = [{"version": r["version"], "body": json.loads(text), "status": r["status"], "assignee": r["assignee"],
+            "agent": r["agent"], "ts": r["ts"], "current": False}
+           for r, text in history.all_bodies(conn, item_id, row["body"], row["version"])]
+    return [cur, *old]
+
+
+def restore(conn: sqlite3.Connection, agent: Agent, item_id: int, *, version: int, expected_version: int) -> dict[str, Any]:
+    """Make an earlier version current again (as a new version; nothing is lost)."""
+    with db.tx(conn):
+        row = _load(conn, agent, item_id)
+        _guard(row, agent, expected_version, conn)
+        if row["s_type"] == "process":
+            raise errors.Invalid("process runs and steps cannot be restored")
+        found = history.body_at(conn, item_id, version, row["body"], row["version"])
+        if found is None:
+            raise errors.NotFound(f"item {item_id} has no stored version {version}")
+        old, body = found
+        schemas.validate(conn, _item_type(row), json.loads(body))
+        return _commit(conn, agent, row, "item.restore", {"body": body, "status": old["status"]})
+
+
 def update(
     conn: sqlite3.Connection, agent: Agent, item_id: int, *, expected_version: int,
     body: dict[str, Any] | None = None, status: str | None = None, assignee: str | None = None,
@@ -252,6 +296,8 @@ def update(
         row = _load(conn, agent, item_id)
         _guard(row, agent, expected_version, conn)
         _process_guard(row, status=status, body=body)
+        if row["s_item_type"] == "document" and body and any(k in body for k in DOC_FIXED):
+            raise errors.Invalid(f"{', '.join(DOC_FIXED)} describe the stored file; only title, notes, tags and path can change")
         fields: dict[str, Any] = {}
         if body is not None:
             merged = _merge(json.loads(row["body"]), body)
