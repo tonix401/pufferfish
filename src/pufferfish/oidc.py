@@ -86,6 +86,9 @@ class JwtVerifier:
 
     def _admit(self, conn: sqlite3.Connection, claims: dict[str, Any]) -> bool:
         name = claims[self.agent_claim]
+        if not isinstance(name, str) or not auth.NAME_RE.match(name):  # e.g. "ui:x" would act as the dashboard
+            _fail(conn, f"token names an invalid agent {str(name)[:80]!r}")
+            return False
         if _provision(conn, name, self.issuer):
             return True
         _fail(conn, f"agent {name} is revoked")

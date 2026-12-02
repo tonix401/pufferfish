@@ -181,7 +181,7 @@ def ack(conn: sqlite3.Connection, agent: Agent, ids: list[int]) -> int:
             r["id"] for r in conn.execute(
                 f"SELECT i.id FROM items i JOIN spaces s ON s.id = i.space_id"
                 f" WHERE i.id IN ({marks}) AND {VISIBLE.replace(':me', '?')}",
-                [*ids, agent.name],
+                [*ids, agent.name, agent.name],
             )
         }
         if missing := [i for i in ids if i not in visible]:

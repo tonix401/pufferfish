@@ -166,3 +166,20 @@ def test_serve_builds_an_oidc_verifier_from_flags(tmp_path):
 
     assert isinstance(v, oidc.ChainVerifier)
     assert v.jwt.audience == "https://hub.example/mcp" and v.jwt.agent_claim == "client_id"
+
+
+def test_protected_resource_metadata_names_the_oidc_issuer(tmp_path):
+    from starlette.testclient import TestClient
+
+    from pufferfish import server
+
+    store = db.Store(tmp_path / "pf.db")
+    try:
+        for issuer, expected in ((None, "https://hub.example/"), (ISS, ISS)):
+            app = server.build_app(store, public_url="https://hub.example", issuer_url=issuer)
+            with TestClient(app, base_url="https://hub.example") as c:
+                meta = c.get("/.well-known/oauth-protected-resource/mcp").json()
+            assert meta["resource"] == "https://hub.example/mcp"
+            assert [u.rstrip("/") for u in meta["authorization_servers"]] == [expected.rstrip("/")]
+    finally:
+        store.close()
