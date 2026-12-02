@@ -258,6 +258,68 @@ MIGRATIONS: list[str] = [
         PRIMARY KEY (user, key)
     );
     """,
+    # 14: remote agent sessions. Events live outside the audit chain (which cannot be pruned); the chain only
+    # records start, finish, cancel and approvals.
+    """
+    CREATE TABLE devices (
+        name          TEXT PRIMARY KEY,
+        runtimes      TEXT NOT NULL,             -- JSON list: claude, hermes
+        profiles      TEXT NOT NULL,             -- JSON list: allowlist of profile names the runner offers
+        registered_by TEXT NOT NULL,             -- the runner's agent name; only it may claim for this device
+        last_seen     TEXT NOT NULL
+    );
+    CREATE TABLE sessions (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        runtime          TEXT NOT NULL,
+        device           TEXT NOT NULL,
+        profile          TEXT NOT NULL,
+        prompt           TEXT NOT NULL,
+        cwd              TEXT,
+        status           TEXT NOT NULL,          -- queued running waiting_approval done failed cancelled
+        origin           TEXT NOT NULL,          -- dashboard | hook
+        created_by       TEXT NOT NULL,
+        created_at       TEXT NOT NULL,
+        updated_at       TEXT NOT NULL,
+        finished_at      TEXT,
+        lease_owner      TEXT,
+        lease_until      TEXT,
+        external_id      TEXT,                   -- the runtime's own session id
+        cancel_requested INTEGER NOT NULL DEFAULT 0,
+        result           TEXT
+    );
+    CREATE INDEX sessions_device ON sessions (device, status);
+    CREATE INDEX sessions_external ON sessions (device, runtime, external_id);
+    CREATE TABLE session_events (
+        session_id INTEGER NOT NULL REFERENCES sessions(id),
+        seq        INTEGER NOT NULL,
+        ts         TEXT NOT NULL,
+        kind       TEXT NOT NULL,
+        parent_seq INTEGER,                      -- tool calls and subagent turns nest under another event
+        agent      TEXT,                         -- which (sub)agent produced it
+        payload    TEXT NOT NULL,
+        PRIMARY KEY (session_id, seq)
+    );
+    CREATE TABLE session_messages (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER NOT NULL REFERENCES sessions(id),
+        text       TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        delivered  INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE session_approvals (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id   INTEGER NOT NULL REFERENCES sessions(id),
+        tool         TEXT NOT NULL,
+        input        TEXT NOT NULL,
+        status       TEXT NOT NULL DEFAULT 'pending',   -- pending approved denied
+        requested_at TEXT NOT NULL,
+        decided_by   TEXT,
+        decided_at   TEXT,
+        reason       TEXT
+    );
+    CREATE INDEX approvals_pending ON session_approvals (status);
+    """,
 ]
 
 

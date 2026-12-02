@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Agent sessions on devices** (`automation`): start Claude Code or Hermes from the dashboard on any device with a
+  runner (`pufferfish runner`), watch messages, tool calls and nested subagents live (server-sent events), approve
+  tool calls in the dashboard, send follow-ups, cancel. Sessions started in a terminal show up through hooks
+  (`pufferfish hook claude`) and a Hermes `state.db` watcher. Migration 14 adds `devices`, `sessions`,
+  `session_events`, `session_messages`, `session_approvals`. New tools: `device_register`, `session_claim`,
+  `session_events`, `session_heartbeat`, `session_finish`, `session_approval_request`, `session_approval`,
+  `session_report`. See `docs/sessions.md`.
+- **Dashboard**: Sessions page, agent approvals in the Inbox, faint pufferfish background and a new favicon.
+- UI writes now wake long-polls (`events_wait`, runners) at once instead of at the next recheck.
+
 ## 0.4.0 (2026-12-02)
 
 From the UX/product review: the knowledge base is the product, the rest plugs in.

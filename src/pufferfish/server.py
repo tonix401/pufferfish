@@ -18,7 +18,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl, BaseModel
 from starlette.applications import Starlette
 
-from . import (__version__, audit, auth, catchup, db, documents, errors, feed, fileapi, hookapi, items, jobs, messages,
+from . import (__version__, audit, auth, catchup, db, documents, errors, feed, fileapi, hookapi, items, jobs, messages, sessions,
                modules, notes, processes, schemas, search, spaces, triggers, usage)
 
 log = logging.getLogger("pufferfish")
@@ -80,13 +80,14 @@ def _head(conn: Any) -> int:
 def build_server(
     store: db.Store, *, public_url: str, verifier: Any = None, issuer_url: str | None = None,
     notes_space: str = "knowledge", enabled_modules: tuple[str, ...] = modules.ALL,
+    notifier: Notifier | None = None,
 ) -> MCPServer:
     """verifier: an mcp TokenVerifier; defaults to API keys (see oidc.ChainVerifier for JWTs).
 
     issuer_url: the OIDC issuer to advertise as authorization server in the protected-resource
     metadata, so MCP clients can log in there. Defaults to this server (API keys only)."""
     resource = public_url.rstrip("/") + "/mcp"
-    notifier = Notifier()
+    notifier = notifier or Notifier()
     server_modules = modules.parse(enabled_modules)
     mcp = PufferServer(
         "pufferfish",
@@ -559,6 +560,87 @@ def build_server(
         return await write(jobs.finish, _caller("write"), id, status=status, result=result, message=message)
 
     @tool
+    async def device_register(name: str, runtimes: list[str], profiles: list[str]) -> dict[str, Any]:
+        """Runner: announce this device (call every minute or so; it also shows the device online).
+
+        runtimes: claude and/or hermes. profiles: the allowlist of profile names you will run, e.g.
+        "readonly", "repo-edit". The dashboard can only pick from these. Only you can claim for the device.
+        """
+        return await write(sessions.register_device, _caller("write"), name, runtimes, profiles)
+
+    @tool
+    async def session_claim(device: str, wait_seconds: float = 25, ttl_seconds: int = 120) -> dict[str, Any]:
+        """Runner: take the next queued dashboard session for your device, waiting up to wait_seconds (max 55).
+
+        Returns {"session": {...}} or {"session": null}. A claimed session needs session_heartbeat within
+        ttl_seconds, or it shows stale.
+        """
+        agent = _caller("write")
+        deadline = time.monotonic() + max(0.0, min(wait_seconds, MAX_WAIT))
+        while True:
+            version = notifier.version
+            got = await write(sessions.claim, agent, device, ttl_seconds=ttl_seconds)
+            remaining = deadline - time.monotonic()
+            if got is not None or remaining <= 0:
+                return {"session": got}
+            await notifier.wait_past(version, min(remaining, POLL))
+
+    @tool
+    async def session_events(id: int, events: list[dict[str, Any]], external_id: str | None = None) -> dict[str, Any]:
+        """Runner: append events to your session (up to 200 per call).
+
+        Each event: {"kind", "payload", "agent"?, "parent_seq"?}. kind is one of user_message, assistant_message,
+        thinking, tool_call, tool_result, subagent_start, subagent_end, approval, status, error. Nest a tool_result
+        or a subagent's turns under the event that started them with parent_seq. Long text is truncated and
+        credentials are blanked on the server. external_id is the runtime's own session id.
+        """
+        return await write(sessions.add_events, _caller("write"), id, events, external_id=external_id)
+
+    @tool
+    async def session_heartbeat(id: int, ttl_seconds: int = 120) -> dict[str, Any]:
+        """Runner: keep your session alive. Returns {"cancel": bool, "messages": [{"id","text"}], "status"}.
+
+        If cancel is true, stop the agent and call session_finish with status cancelled. Messages are
+        follow-up prompts from the dashboard, delivered once.
+        """
+        return await store.run(sessions.heartbeat, _caller("write"), id, ttl_seconds=ttl_seconds)
+
+    @tool
+    async def session_finish(id: int, status: str = "done", result: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Runner: end your session: status done | failed | cancelled, with an optional result object."""
+        return await write(sessions.finish, _caller("write"), id, status=status, result=result)
+
+    @tool
+    async def session_approval_request(id: int, tool: str, input: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Runner: ask the dashboard to allow a tool call. Poll session_approval until status is not pending."""
+        return await write(sessions.request_approval, _caller("write"), id, tool, input)
+
+    @tool
+    async def session_approval(approval_id: int, wait_seconds: float = 25) -> dict[str, Any]:
+        """Runner: the state of an approval request (pending | approved | denied), waiting up to wait_seconds."""
+        agent = _caller("write")
+        deadline = time.monotonic() + max(0.0, min(wait_seconds, MAX_WAIT))
+        while True:
+            version = notifier.version
+            ap = await store.run(sessions.approval_status, agent, approval_id)
+            remaining = deadline - time.monotonic()
+            if ap["status"] != "pending" or remaining <= 0:
+                return ap
+            await notifier.wait_past(version, min(remaining, POLL))
+
+    @tool
+    async def session_report(
+        device: str, runtime: str, external_id: str, events: list[dict[str, Any]], cwd: str | None = None,
+        prompt: str | None = None, status: str | None = None,
+    ) -> dict[str, Any]:
+        """Hooks: show a session started in a terminal. Creates it on first call, then appends events.
+
+        external_id is the runtime's own session id. status (done | failed | cancelled) ends it.
+        """
+        return await write(sessions.report, _caller("write"), device=device, runtime=runtime,
+                           external_id=external_id, events=events, cwd=cwd, prompt=prompt, status=status)
+
+    @tool
     async def audit_query(
         agent: str | None = None, action: str | None = None, target: str | None = None,
         after_seq: int = 0, limit: int = 100,
@@ -616,8 +698,10 @@ def build_app(
     netloc = urlsplit(public_url).netloc
     hosts: list[str] = sorted({netloc, "127.0.0.1:*", "localhost:*", "[::1]:*", *(allowed_hosts or [])})
     security = TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=[])
+    notifier = Notifier()
     app = build_server(store, public_url=public_url, verifier=verifier, issuer_url=issuer_url,
-                       notes_space=notes_space, enabled_modules=enabled_modules).streamable_http_app(
+                       notes_space=notes_space, enabled_modules=enabled_modules,
+                       notifier=notifier).streamable_http_app(
         transport_security=security)
     app.router.routes[0:0] = fileapi.routes(store, verifier or auth.ApiKeyVerifier(store))
     on = modules.parse(enabled_modules)
@@ -641,5 +725,5 @@ def build_app(
     if ui is not None:
         from . import ui as dashboard
 
-        app.router.routes[0:0] = dashboard.routes(store, ui, public_url, on, notes_space)
+        app.router.routes[0:0] = dashboard.routes(store, ui, public_url, on, notes_space, notifier)
     return app

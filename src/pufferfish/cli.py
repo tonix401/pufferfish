@@ -195,6 +195,18 @@ def _job(args: argparse.Namespace) -> int:
     return asyncio.run(jobclient.run(args.url, key, args.space, args.name, cmd, ttl=args.ttl, cafile=args.cafile))
 
 
+def _runner(args: argparse.Namespace) -> int:
+    from . import runner
+
+    return runner.main(args)
+
+
+def _hook(args: argparse.Namespace) -> int:
+    from .runner import hooks
+
+    return hooks.main(args)
+
+
 def _doc(args: argparse.Namespace) -> int:
     from pathlib import Path
 
@@ -340,6 +352,15 @@ def parser() -> argparse.ArgumentParser:
     jr.add_argument("--cafile", help="CA bundle for a self-signed server certificate")
     jr.add_argument("cmd", nargs=argparse.REMAINDER, help="-- COMMAND [ARGS...]")
     j.set_defaults(fn=_job)
+
+    rn = sub.add_parser("runner", help="serve dashboard-started agent sessions on this device (key from $PUFFERFISH_KEY)")
+    rn.add_argument("--config", default="~/.config/pufferfish/runner.json", help="url, device and the profile allowlist")
+    rn.add_argument("--once", action="store_true", help="run one session, then exit (for testing)")
+    rn.set_defaults(fn=_runner)
+
+    hk = sub.add_parser("hook", help="agent hook: spool this event so the runner shows terminal sessions in the dashboard")
+    hk.add_argument("runtime", choices=["claude"])
+    hk.set_defaults(fn=_hook)
 
     d = sub.add_parser("doc", help="store and fetch documents on a pufferfish server (key from $PUFFERFISH_KEY)")
     d.add_argument("--url", default=os.environ.get("PUFFERFISH_URL", "http://127.0.0.1:8765/mcp"),

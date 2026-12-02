@@ -191,6 +191,8 @@ async function inboxView() {
     if (d.approvals.length) parts.push(h('div', {class: 'panel'}, h('h2', {}, `Waiting for your decision (${d.approvals.length})`),
       ...d.approvals.map(x => h('div', {class: 'result'}, h('strong', {}, x.title), ' ', h('span', {class: 'muted small'}, `${x.space} · `), link(`#/runs/${x.run}`, x.run_title),
         h('span', {class: 'muted small'}, ` · ${ago(x.waiting_since)}`), x.description ? h('p', {}, x.description) : null, decideBox(x.run, x.step, again)))));
+    if (d.session_approvals && d.session_approvals.length) parts.push(h('div', {class: 'panel'}, h('h2', {}, `Agents asking to run a tool (${d.session_approvals.length})`),
+      ...d.session_approvals.map(a => approvalCard(a, again, true))));
     if (d.review && d.review.edits.length) parts.push(h('div', {class: 'panel'},
       h('div', {class: 'row'}, h('h2', {}, `Agent edits to review (${d.review.edits.length})`),
         h('button', {title: 'Mark everything as seen', onclick: async () => { await send('review/done', {seq: d.review.head}); again(); }}, 'Mark all as seen')),
@@ -1340,19 +1342,162 @@ async function newList(kind) {
   name.focus();
 }
 
+// ---------------------------------------------------------------- agent sessions on devices
+
+const LIVE = ['queued', 'running', 'waiting_approval'];
+function sessionBadge(x) { return badge(x.stale ? x.status + ' (stale)' : x.status, x.stale ? 'st-stale' : (x.status === 'waiting_approval' ? 'st-warn' : x.status === 'running' ? 'st-in_progress' : '')); }
+function brief(v, n) { const t = typeof v === 'string' ? v : JSON.stringify(v); return !t ? '' : t.length > (n || 90) ? t.slice(0, n || 90) + '…' : t; }
+
+function approvalCard(a, after, sessionLink) {
+  const note = h('input', {type: 'text', placeholder: 'Reason (optional)', class: 'grow'});
+  const decide = async allow => { try { await send(`session-approvals/${a.id}/decide`, {allow, reason: note.value || null}); after(); } catch (e) { alert(e.message); } };
+  return h('div', {class: 'approval'},
+    h('div', {class: 'row'}, badge('asks', 'st-warn'), h('strong', {}, a.tool), sessionLink ? link(`#/sessions/${a.session_id}`, `session ${a.session_id}`) : null, h('span', {class: 'muted small'}, when(a.requested_at))),
+    pre(a.input),
+    h('div', {class: 'row'}, note, h('button', {class: 'primary', onclick: () => decide(true)}, 'Allow'), h('button', {onclick: () => decide(false)}, 'Deny')));
+}
+
+async function sessionsView() {
+  const devices = await api('devices');
+  const dev = h('select', {}), rt = h('select', {}), prof = h('select', {});
+  const prompt = h('textarea', {rows: 3, placeholder: 'What should the agent do?'});
+  const msg = h('span', {class: 'muted small'});
+  const fill = (sel, opts) => sel.replaceChildren(...opts.map(o => h('option', {value: o}, o)));
+  const pick = () => { const d = devices.find(x => x.name === dev.value); fill(rt, d ? d.runtimes : []); fill(prof, d ? d.profiles : []); };
+  fill(dev, devices.map(d => d.name)); dev.addEventListener('change', pick); pick();
+  const start = async () => {
+    msg.textContent = '';
+    try { const r = await send('sessions/create', {device: dev.value, runtime: rt.value, profile: prof.value, prompt: prompt.value}); location.hash = '#/sessions/' + r.id; }
+    catch (e) { msg.textContent = e.message; }
+  };
+  const form = devices.length
+    ? h('div', {class: 'panel'}, h('div', {class: 'row'}, dev, rt, prof), prompt, h('div', {class: 'row'}, h('button', {class: 'primary', onclick: start}, 'Start'), msg))
+    : h('div', {class: 'panel muted'}, 'No device has registered yet. Run ', h('code', {}, 'pufferfish runner'), ' on one.');
+  const v = simple('Sessions', 'sessions', list => [
+    ...section('Devices', h('div', {id: 'devs'}, h('span', {class: 'muted'}, 'loading…'))),
+    ...section('Sessions', table(['', 'Status', 'Where', 'Prompt', 'Agents · tools', 'Last', 'Updated'], list.map(x => [
+      link('#/sessions/' + x.id, '#' + x.id), sessionBadge(x), [x.device, h('span', {class: 'muted small'}, ` ${x.runtime}/${x.profile}`), x.origin === 'hook' ? [' ', badge('terminal')] : ''],
+      brief(x.prompt, 70), `${x.subagents} · ${x.tool_calls}`, x.last ? brief(x.last.payload.text || x.last.payload.name || x.last.payload, 60) : '', when(x.updated_at)]), 'No sessions yet.')),
+  ], form);
+  const refresh = v.refresh;
+  v.refresh = async () => {
+    await refresh();
+    const box = document.getElementById('devs');
+    if (box) box.replaceChildren(table(['Device', 'State', 'Runtimes', 'Profiles', 'Running', 'Seen'], (await api('devices')).map(d => [
+      d.name, badge(d.online ? 'online' : 'offline', d.online ? 'st-ok' : 'st-stale'), d.runtimes.join(', '), d.profiles.join(', '), d.running, when(d.last_seen)]), 'No devices.'));
+  };
+  return v;
+}
+
+function sessionView(id) {
+  const head = h('div', {class: 'panel'}), approvals = h('div'), feed = h('div', {class: 'transcript'});
+  const text = h('textarea', {rows: 2, placeholder: 'Follow-up message'});
+  const sendBtn = h('button', {class: 'primary'}, 'Send');
+  const bar = h('div', {class: 'panel'}, text, h('div', {class: 'row'}, sendBtn, h('span', {class: 'muted small', id: 'msg-note'})));
+  const nodes = new Map();        // seq -> {box, kids}
+  let es = null, last = 0, state = null, closed = false;
+
+  function paintHead() {
+    const x = state; if (!x) return;
+    const live = LIVE.includes(x.status);
+    head.replaceChildren(
+      h('div', {class: 'row'}, h('strong', {}, `#${x.id}`), sessionBadge(x), h('span', {}, `${x.device} · ${x.runtime}/${x.profile}`), x.origin === 'hook' ? badge('terminal') : null, h('span', {class: 'grow'}),
+        live && x.origin === 'dashboard' ? h('button', {onclick: async () => { try { await send(`sessions/${id}/cancel`, {}); } catch (e) { alert(e.message); } }}, x.cancel_requested ? 'Cancelling…' : 'Cancel') : null),
+      h('div', {class: 'muted small'}, `started ${when(x.created_at).textContent} by ${x.created_by}`, x.external_id ? ` · ${x.runtime} session ${x.external_id}` : '', x.result && x.result.total_cost_usd ? ` · $${x.result.total_cost_usd.toFixed(3)}` : '', x.result && x.result.error ? ' · ' + brief(x.result.error, 160) : ''));
+    bar.hidden = x.origin !== 'dashboard' || (!live && !x.external_id);
+    sendBtn.textContent = live ? 'Send' : 'Resume with message';
+    approvals.replaceChildren(...(x.approvals || []).map(a => approvalCard(a, () => {}, false)));
+  }
+
+  function place(box, ev) {
+    const parent = ev.parent_seq && nodes.get(ev.parent_seq);
+    (parent ? parent.kids : feed).append(box);
+  }
+  function card(ev, cls, ...inner) {
+    const who = ev.agent ? agent(ev.agent) : null;
+    return h('div', {class: 'ev ' + cls}, who, ...inner);
+  }
+  function render(ev) {
+    const p = ev.payload || {};
+    let box, kids = null;
+    if (ev.kind === 'tool_call') {
+      kids = h('div', {class: 'kids'});
+      box = h('details', {class: 'ev tool'}, h('summary', {}, ev.agent ? agent(ev.agent) : null, h('span', {class: 'ico'}, '⚙'), h('strong', {}, p.name || 'tool'), ' ', h('span', {class: 'muted'}, brief(p.input, 110))), pre(p.input), kids);
+    } else if (ev.kind === 'tool_result') {
+      const t = p.text || '';
+      const d = h('details', {class: 'ev result' + (p.is_error ? ' bad-text' : ''), open: t.length < 300}, h('summary', {}, h('span', {class: 'ico'}, p.is_error ? '✖' : '↳'), h('span', {class: 'muted'}, brief(t.replace(/\s+/g, ' '), 100) || '(empty)')), pre(t));
+      box = d;
+    } else if (ev.kind === 'subagent_start') {
+      kids = h('div', {class: 'kids'});
+      box = h('div', {class: 'ev sub'}, h('span', {class: 'ico'}, '⎇'), agent(ev.agent || 'subagent'), ' ', h('span', {class: 'muted'}, brief(p.description || p.type || '', 120)), p.prompt ? h('details', {}, h('summary', {class: 'muted small'}, 'prompt'), pre(p.prompt)) : null, kids);
+    } else if (ev.kind === 'subagent_end') {
+      box = h('div', {class: 'ev sub'}, h('span', {class: 'ico'}, '⎇'), agent(ev.agent || 'subagent'), ' ', badge(p.status || 'done', 'st-ok'), p.summary ? h('details', {}, h('summary', {class: 'muted small'}, 'summary'), pre(p.summary)) : null);
+    } else if (ev.kind === 'user_message') {
+      box = card(ev, 'user', h('div', {class: 'bubble'}, p.text || ''));
+    } else if (ev.kind === 'assistant_message') {
+      box = card(ev, 'assistant', h('div', {class: 'bubble'}, p.text || ''));
+    } else if (ev.kind === 'thinking') {
+      box = h('details', {class: 'ev think'}, h('summary', {class: 'muted small'}, '… thinking'), pre(p.text || ''));
+    } else if (ev.kind === 'approval') {
+      box = h('div', {class: 'ev status'}, h('span', {class: 'ico'}, '?'), `${p.tool}: `, badge(p.decision || 'pending', p.decision === 'approved' ? 'st-ok' : p.decision === 'denied' ? 'st-bad' : 'st-warn'), p.by ? ` by ${p.by}` : '', p.reason ? ` · ${p.reason}` : '');
+    } else if (ev.kind === 'error') {
+      box = h('div', {class: 'ev bad-text'}, h('span', {class: 'ico'}, '✖'), brief(p.text || p, 400));
+    } else {
+      box = h('div', {class: 'ev status muted small'}, p.status || ev.kind, p.model ? ` · ${p.model}` : '', ' · ', when(ev.ts));
+    }
+    nodes.set(ev.seq, {box, kids});
+    const near = window.innerHeight + window.scrollY >= document.body.scrollHeight - 160;
+    place(box, ev);
+    last = ev.seq;
+    if (near) box.scrollIntoView({block: 'end'});
+  }
+
+  function open() {
+    if (es || closed) return;
+    es = new EventSource(`/ui/api/sessions/${id}/stream?after=${last}`);
+    es.addEventListener('event', m => render(JSON.parse(m.data)));
+    es.addEventListener('state', m => { state = {...(state || {}), ...JSON.parse(m.data)}; paintHead(); });
+    es.addEventListener('end', () => { es.close(); es = null; });
+    es.onerror = () => { /* the browser reconnects with Last-Event-ID */ };
+  }
+  sendBtn.addEventListener('click', async () => {
+    if (!text.value.trim()) return;
+    try { const r = await send(`sessions/${id}/message`, {text: text.value}); text.value = ''; state = {...state, ...r}; paintHead(); if (!es) open(); }
+    catch (e) { document.getElementById('msg-note').textContent = e.message; }
+  });
+  return {
+    title: 'Session ' + id,
+    el: h('div', {}, h('h1', {}, h('a', {href: '#/sessions'}, 'Sessions'), ` › #${id}`), head, approvals, feed, bar),
+    async start() {
+      state = await api(`sessions/${id}`);
+      state.approvals = state.approvals || [];
+      state.events.forEach(render);
+      paintHead(); open();
+    },
+    async refresh() {
+      if (!state || document.hidden) return;
+      const x = await api(`sessions/${id}?after=${last}`);   // the head and approvals; events arrive over the stream
+      state = {...state, ...x, events: undefined};
+      paintHead();
+      if (!es && LIVE.includes(x.status)) open();
+    },
+    stop() { closed = true; if (es) es.close(); es = null; },
+  };
+}
+
 // ---------------------------------------------------------------- shell
 
 const GROUPS = [
   {key: 'inbox', label: 'Inbox', icon: '✉', pages: [['inbox', 'Inbox']]},
   {key: 'knowledge', label: 'Knowledge', icon: '✎', need: ['knowledge'], pages: [['notes', 'Notes'], ['search', 'Search'], ['graph', 'Graph'], ['upload', '＋ Upload']]},
-  {key: 'work', label: 'Work', icon: '✔', need: ['work', 'automation'], pages: [['chats', 'Chats', 'work'], ['lists', 'Lists', 'work'], ['processes', 'Processes', 'automation'], ['jobs', 'Jobs', 'automation']]},
+  {key: 'work', label: 'Work', icon: '✔', need: ['work', 'automation'], pages: [['chats', 'Chats', 'work'], ['lists', 'Lists', 'work'], ['processes', 'Processes', 'automation'], ['jobs', 'Jobs', 'automation'], ['sessions', 'Sessions', 'automation']]},
   {key: 'admin', label: 'Admin', icon: '⚙', pages: [['overview', 'System status'], ['agents', 'Agents'], ['usage', 'Usage'], ['audit', 'Audit log'], ['types', 'Item types'], ['spaces', 'Spaces']]},
 ];
 const PAGE_GROUP = {inbox: 'inbox', notes: 'knowledge', search: 'knowledge', graph: 'knowledge', upload: 'knowledge', chats: 'work', lists: 'work', processes: 'work',
-  runs: 'work', jobs: 'work', overview: 'admin', agents: 'admin', usage: 'admin', audit: 'admin', types: 'admin', spaces: 'admin'};
+  runs: 'work', jobs: 'work', sessions: 'work', overview: 'admin', agents: 'admin', usage: 'admin', audit: 'admin', types: 'admin', spaces: 'admin'};
 const ROUTES = [
   [/^inbox$/, inboxView], [/^overview$/, overview], [/^upload(?:\?(.*))?$/, uploadView], [/^notes(?:\?(.*))?$/, notesView], [/^search(?:\?(.*))?$/, searchView], [/^graph(?:\?(.*))?$/, graphView], [/^chats(?:\/(\d+))?$/, chats], [/^lists$/, listsIndex], [/^lists\/(\d+)$/, listView], [/^items\/(\d+)$/, itemView],
-  [/^processes$/, processesView], [/^runs\/(\d+)$/, runView], [/^jobs$/, jobsView], [/^agents$/, agentsView], [/^usage$/, usageView],
+  [/^processes$/, processesView], [/^runs\/(\d+)$/, runView], [/^jobs$/, jobsView], [/^sessions$/, sessionsView], [/^sessions\/(\d+)$/, sessionView], [/^agents$/, agentsView], [/^usage$/, usageView],
   [/^audit$/, auditView], [/^types$/, typesView], [/^spaces$/, spacesView],
 ];
 let lastGroup = 'inbox';
@@ -1387,6 +1532,7 @@ async function route() {
     try {
       const view = await make(...m.slice(1));
       if (mine !== token) return;
+      if (current && current.stop) current.stop();
       current = view;
       document.title = view.title + ' · pufferfish';
       main.className = view.chat ? 'chat' : '';
@@ -1407,7 +1553,7 @@ async function tick() {
   catch (e) { if (mine === token) document.getElementById('status').textContent = '○ ' + (e.message || 'offline'); }
 }
 async function navBadge() {
-  try { const d = await api('inbox'); navAttention = d.attention.length + d.approvals.length + (d.review ? d.review.edits.length : 0); paintNav((location.hash || '#/inbox').replace(/^#\//, '').split(/[/?]/)[0]); } catch (e) { /* ignore */ }
+  try { const d = await api('inbox'); navAttention = d.attention.length + d.approvals.length + (d.session_approvals || []).length + (d.review ? d.review.edits.length : 0); paintNav((location.hash || '#/inbox').replace(/^#\//, '').split(/[/?]/)[0]); } catch (e) { /* ignore */ }
 }
 
 document.getElementById('q').addEventListener('keydown', e => {

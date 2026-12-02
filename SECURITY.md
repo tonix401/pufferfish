@@ -7,6 +7,12 @@ Please report vulnerabilities privately through GitHub security advisories
 
 ## Model
 
+- **Agent sessions:** with the `automation` module and `--ui`, a dashboard admin can start agents on devices that run
+  `pufferfish runner`. The server never executes anything: the runner only offers profiles from its own config file,
+  its key can claim only its own device, tool calls need dashboard approval by default and every start, cancel and
+  decision is in the audit chain. Session transcripts are truncated, scrubbed of credential-like strings and deleted
+  after 30 days. See `docs/sessions.md`.
+
 - **Transport:** TLS (built in or via a proxy). Plaintext is refused on
   non-loopback addresses unless `--insecure` is given. Host headers are checked
   against an allowlist (DNS rebinding protection).

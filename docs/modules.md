@@ -8,7 +8,7 @@ the tools it needs.
 | `core` (always on) | `whoami`, `catch_up`, `space_list`, `search_items`, `item_get`, `events_wait`, `usage_report` | orientation and search |
 | `knowledge` | `note_view/write/edit/move/delete/history`, `doc_add`, `doc_read`, `item_links`, `item_related`, `kb_report` | notes and documents |
 | `work` | `post`, `read`, `inbox`, `ack`, `item_create/query/update/claim/release` | chats, DMs, todo lists |
-| `automation` | `process_*`, `trigger_*`, `job_*` | runs, approvals, schedules, jobs |
+| `automation` | `process_*`, `trigger_*`, `job_*`, `session_*`, `device_register` | runs, approvals, schedules, jobs, agent sessions on devices (`docs/sessions.md`) |
 | `admin` | `space_create/members/archive`, `type_*`, `audit_query` | managing spaces and types |
 
 A knowledge-only key sees 18 tools; the full server has 48.

@@ -174,3 +174,17 @@ dialog.panel { color: var(--text); min-width: min(520px, 92vw); } dialog::backdr
 .toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 50; display: flex; gap: 12px; align-items: center;
   background: var(--panel); border: 1px solid var(--accent); border-radius: 8px; padding: 8px 14px; box-shadow: 0 6px 24px rgba(0, 0, 0, .35); }
 .toast .x { border: 0; background: none; font-size: 18px; padding: 0 4px; color: var(--muted); }
+
+/* sessions: a live transcript of messages, tool calls and subagents */
+.transcript { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+.ev { font-size: 13px; } .ev .ico { display: inline-block; width: 1.4em; color: var(--muted); text-align: center; }
+.ev.user .bubble { background: var(--mine); border-radius: 10px; padding: 6px 10px; white-space: pre-wrap; margin-left: auto; max-width: 80%; }
+.ev.assistant .bubble { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; white-space: pre-wrap; max-width: 90%; }
+.ev.user, .ev.assistant { display: flex; flex-direction: column; gap: 2px; }
+details.tool, details.result, details.think, .ev.sub { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; }
+details.tool > summary, details.result > summary { cursor: pointer; }
+details.result { background: var(--panel2); margin: 4px 0 2px; }
+.ev .kids { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 4px 14px; padding-left: 8px; border-left: 2px solid var(--line); }
+.ev.sub { border-style: dashed; } .ev.status { padding: 0 4px; }
+.approval { border: 1px solid var(--warn); border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; background: var(--panel); }
+.approval pre { max-height: 160px; }

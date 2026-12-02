@@ -28,7 +28,9 @@ TOOL_MODULE: dict[str, str] = {
                      "item_release"), "work"),
     **dict.fromkeys(("process_start", "process_status", "process_advance", "process_pending", "process_decide",
                      "process_cancel", "trigger_create", "trigger_list", "trigger_set", "trigger_delete", "trigger_fire",
-                     "job_start", "job_heartbeat", "job_finish"), "automation"),
+                     "job_start", "job_heartbeat", "job_finish", "device_register", "session_claim", "session_events",
+                     "session_heartbeat", "session_finish", "session_approval_request", "session_approval",
+                     "session_report"), "automation"),
     **dict.fromkeys(("space_create", "space_members", "space_archive", "type_define", "type_update", "type_list",
                      "audit_query"), "admin"),
 }

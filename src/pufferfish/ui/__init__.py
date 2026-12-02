@@ -21,7 +21,8 @@ from starlette.routing import Route
 
 from urllib.parse import urlsplit
 
-from .. import audit, db, documents, errors, fileapi, items, messages, modules, notes, processes, search, spaces, triggers
+from .. import (audit, db, documents, errors, fileapi, items, messages, modules, notes, processes, search, sessions,
+                  spaces, triggers)
 from ..auth import Agent
 from . import queries
 from .session import LOGIN_COOKIE, LOGIN_TTL, SESSION_COOKIE, Oidc, UiConfig, sign, unsign
@@ -48,7 +49,7 @@ def _page(title: str, body: str, status: int = 200) -> HTMLResponse:
 
 
 def routes(store: db.Store, cfg: UiConfig, public_url: str, enabled: tuple[str, ...] = modules.ALL,
-           notes_space: str = "knowledge") -> list[Route]:
+           notes_space: str = "knowledge", notifier: Any = None) -> list[Route]:
     oidc = Oidc(cfg)
     redirect_uri = public_url.rstrip("/") + "/ui/callback"
     chain: dict[str, Any] = {"at": 0.0, "value": None}
@@ -238,6 +239,8 @@ def routes(store: db.Store, cfg: UiConfig, public_url: str, enabled: tuple[str, 
                 await store.run(search.sync, store.embedder)
             except Exception:  # noqa: BLE001
                 log.warning("search index update failed after a dashboard write", exc_info=True)
+            if notifier is not None:
+                await notifier.bump()  # wake runners and live session views
             return JSONResponse(data, headers=HEADERS)
 
         return handler
@@ -323,9 +326,11 @@ def routes(store: db.Store, cfg: UiConfig, public_url: str, enabled: tuple[str, 
         data = queries.overview(store.conn)
         if time.monotonic() - chain["at"] > CHAIN_TTL or chain["value"] is None:
             chain.update(at=time.monotonic(), value=queries.verify_chain(store.conn))
-        out: dict[str, Any] = {"attention": data["attention"], "chain": chain["value"], "approvals": [], "review": None}
+        out: dict[str, Any] = {"attention": data["attention"], "chain": chain["value"], "approvals": [], "review": None,
+                               "session_approvals": []}
         if "automation" in enabled:
             out["approvals"] = processes.pending(store.conn)
+            out["session_approvals"] = sessions.pending_approvals(store.conn)
         if "knowledge" in enabled:
             out["review"] = queries.review_edits(store.conn, user)
         return out
@@ -373,6 +378,62 @@ def routes(store: db.Store, cfg: UiConfig, public_url: str, enabled: tuple[str, 
                              embedder=store.embedder, limit=_int(request, "limit") or 30,
                              min_similarity=_float(request, "min_similarity") or search.SUGGEST_MIN)
 
+    def session_create(request: Request, who: Agent, p: dict[str, Any]) -> dict[str, Any]:
+        return sessions.create(store.conn, who, runtime=str(p.get("runtime") or ""), device=str(p.get("device") or ""),
+                               profile=str(p.get("profile") or ""), prompt=str(p.get("prompt") or ""),
+                               cwd=str(p["cwd"]) if p.get("cwd") else None)
+
+    def session_cancel(request: Request, who: Agent, p: dict[str, Any]) -> dict[str, Any]:
+        return sessions.cancel(store.conn, who, request.path_params["id"])
+
+    def session_message(request: Request, who: Agent, p: dict[str, Any]) -> dict[str, Any]:
+        return sessions.message(store.conn, who, request.path_params["id"], str(p.get("text") or ""))
+
+    def approval_decide(request: Request, who: Agent, p: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(p.get("allow"), bool):
+            raise errors.Invalid("allow must be true or false")
+        return sessions.decide(store.conn, who, request.path_params["id"], p["allow"],
+                               str(p["reason"]) if p.get("reason") else None)
+
+    async def session_stream(request: Request) -> Response:
+        """Server-sent events: the session's new events as they land, until it is finished."""
+        if session(request) is None:
+            return JSONResponse({"error": "not signed in"}, 401, headers=HEADERS)
+        sid = request.path_params["id"]
+        try:
+            last = int(request.query_params.get("after") or request.headers.get("last-event-id") or 0)
+        except ValueError:
+            return JSONResponse({"error": "after must be a number"}, 400, headers=HEADERS)
+        try:
+            await store.run(lambda _c: sessions.get(store.conn, sid, after_seq=last, limit=1))
+        except errors.NotFound:
+            return JSONResponse({"error": "not found"}, 404, headers=HEADERS)
+
+        async def gen() -> Any:
+            nonlocal last
+            idle = 0.0
+            while not await request.is_disconnected():
+                version = notifier.version if notifier is not None else 0
+                data = await store.run(lambda _c: sessions.get(store.conn, sid, after_seq=last))
+                for e in data["events"]:
+                    last = e["seq"]
+                    yield f"id: {last}\nevent: event\ndata: {json.dumps(e)}\n\n"
+                head = {k: data[k] for k in ("id", "status", "stale", "cancel_requested", "approvals", "updated_at")}
+                yield f"event: state\ndata: {json.dumps(head)}\n\n"
+                if data["status"] in sessions.FINISHED and not data["events"]:
+                    yield "event: end\ndata: {}\n\n"
+                    return
+                if notifier is not None:
+                    await notifier.wait_past(version, 10)
+                else:
+                    await asyncio.sleep(2)
+                idle += 10
+                if idle >= 600:
+                    return
+
+        return StreamingResponse(gen(), media_type="text/event-stream",
+                                 headers={**HEADERS, "Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
     c = lambda: store.conn  # noqa: E731  (the Store lock is held while fn runs)
     return [
         Route("/ui", index), Route("/ui/", index),
@@ -413,6 +474,15 @@ def routes(store: db.Store, cfg: UiConfig, public_url: str, enabled: tuple[str, 
         Route("/ui/api/runs/{id:int}/decide", writer(run_decide), methods=["POST"]),
         Route("/ui/api/runs/{id:int}", api(lambda r: queries.run_detail(c(), r.path_params["id"]))),
         Route("/ui/api/jobs", api(lambda r: queries.jobs(c()))),
+        Route("/ui/api/devices", api(lambda r: sessions.devices(c()))),
+        Route("/ui/api/sessions", api(lambda r: sessions.list_sessions(
+            c(), device=r.query_params.get("device") or None, status=r.query_params.get("status") or None))),
+        Route("/ui/api/sessions/create", writer(session_create), methods=["POST"]),
+        Route("/ui/api/sessions/{id:int}", api(lambda r: sessions.get(c(), r.path_params["id"], after_seq=_int(r, "after") or 0))),
+        Route("/ui/api/sessions/{id:int}/stream", session_stream),
+        Route("/ui/api/sessions/{id:int}/cancel", writer(session_cancel), methods=["POST"]),
+        Route("/ui/api/sessions/{id:int}/message", writer(session_message), methods=["POST"]),
+        Route("/ui/api/session-approvals/{id:int}/decide", writer(approval_decide), methods=["POST"]),
         Route("/ui/api/agents", api(lambda r: queries.agents(c()))),
         Route("/ui/api/usage", api(lambda r: queries.usage(c(), _int(r, "days") or 14))),
         Route("/ui/api/audit", api(audit_query)),

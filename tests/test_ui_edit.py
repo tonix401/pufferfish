@@ -37,7 +37,8 @@ def post(ui, path, data, headers=GOOD):
 
 def test_every_write_needs_session_origin_and_csrf(ui):
     for path in ("items", "items/1/update", "items/1/restore", "notes/save", "notes/delete", "spaces/create",
-                 "spaces/1/archive", "chats/1/post"):
+                 "spaces/1/archive", "chats/1/post", "sessions/create", "sessions/1/cancel", "sessions/1/message",
+                 "session-approvals/1/decide"):
         assert post(ui, path, {}, headers={"Origin": BASE}).status_code == 403, path
         assert post(ui, path, {}, headers={"Origin": "https://evil.example", "X-CSRF-Token": "t"}).status_code == 403
     ui.cookies.clear()

@@ -21,6 +21,11 @@ pufferfish serve --public-url https://hub.example --oidc-issuer https://idp.exam
 - The MCP endpoint is unchanged: bearer tokens and API keys only. `/ui` accepts only the session cookie
   (HttpOnly, Secure on https, SameSite=Lax, 8 h).
 
+## Sessions
+
+The Work group has a Sessions page: start Claude Code or Hermes on a connected device, follow the transcript live
+and answer tool-call approvals (they also appear in the Inbox). See `docs/sessions.md`.
+
 ## Navigation (0.4)
 
 Four groups: **Inbox** (home), **Knowledge**, **Work**, **Admin**. The Inbox collects what needs you: approval steps
