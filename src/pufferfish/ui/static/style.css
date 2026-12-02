@@ -31,7 +31,8 @@ input[type=search], input[type=text], input[type=date] { min-width: 0; }
 
 #top { display: flex; align-items: center; gap: 12px; padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--line); }
 #top .brand { font-weight: 700; color: var(--text); display: inline-flex; align-items: center; gap: 6px; }
-.logo { width: 26px; height: 26px; background: currentColor; -webkit-mask: url(/ui/pufferfish.svg) center / contain no-repeat; mask: url(/ui/pufferfish.svg) center / contain no-repeat; }
+body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; background: currentColor; opacity: .06;
+  -webkit-mask: url(/ui/pufferfish.svg) center / min(60vmin, 520px) no-repeat; mask: url(/ui/pufferfish.svg) center / min(60vmin, 520px) no-repeat; }
  #menu { display: none; }
 #layout { display: flex; flex: 1; min-height: 0; }
 #nav { width: 190px; flex: none; background: var(--panel); border-right: 1px solid var(--line); padding: 10px 8px; overflow: auto; }

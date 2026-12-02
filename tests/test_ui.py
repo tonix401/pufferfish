@@ -171,6 +171,9 @@ def test_static_assets_carry_a_strict_csp(client, cfg):
         svg = client.get(f"/ui/{name}")
         assert svg.status_code == 200 and svg.headers["content-type"].startswith("image/svg+xml") and "<svg" in svg.text
     assert 'rel="icon"' in r.text
+    fav = client.get("/ui/favicon.svg").text
+    assert "<rect" not in fav and "<use" not in fav and fav.count("<ellipse") == 2  # eyes and mouth, no background
+    assert 'class="logo"' not in r.text
 
 
 # ---------------------------------------------------------------- data
