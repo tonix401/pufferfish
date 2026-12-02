@@ -289,7 +289,7 @@ def parser() -> argparse.ArgumentParser:
     asub = a.add_subparsers(dest="agent_cmd", required=True)
     add = asub.add_parser("add")
     add.add_argument("name")
-    add.add_argument("--scopes", default="read,write", help="comma-separated: read,write,admin")
+    add.add_argument("--scopes", default="read,write", help="comma-separated: read,write,approve,admin")
     asub.add_parser("revoke").add_argument("name")
     asub.add_parser("list")
     a.set_defaults(fn=_agent)
