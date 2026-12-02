@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="50 95 110 110">
+<rect x="50" y="95" width="110" height="110" rx="22" fill="#171d25"/>
+
+  <g
+     id="layer1">
+    <path
+       style="fill:none;stroke:#ffffff;stroke-width:3.20249898;stroke-linecap:round;stroke-dasharray:none;stroke-opacity:1"
+       d="m 104.8421,118.63316 v -8.00798"
+       id="path409" />
+    <use
+       x="0"
+       y="0"
+       href="#path409"
+       id="use597"
+       style="stroke-width:2.64583333;stroke-dasharray:none" />
+    <use
+       x="0"
+       y="0"
+       href="#path409"
+       transform="rotate(30,104.8421,149.8421)"
+       id="use598"
+       style="stroke-width:0.99799911;stroke-dasharray:none" />
+    <use
+       x="0"
+       y="0"
+       href="#path409"
+       transform="rotate(60,104.8421,149.8421)"
+       id="use599"
+       style="stroke-width:2.64583333;stroke-dasharray:none" />
+    <use
+       x="0"
+       y="0"
+       href="#path409"
+       transform="rotate(120,104.8421,149.8421)"
+       id="use601"
+       style="stroke-width:0.99799911;stroke-dasharray:none" />
+    <use
+       x="0"
+       y="0"
+       href="#path409"
+       transform="rotate(150,104.8421,149.8421)"
+       id="use602"
+       style="stroke-width:0.99799911;stroke-dasharray:none" />
+    <use
+       x="0"
+       y="0"
+       href="#path409"
+       transform="rotate(180,104.8421,149.8421)"
+       id="use603"
+       style="stroke-width:0.99799911;stroke-dasharray:none" />
+    <use
+       x="0"
+       y="0"
+       href="#path409"
+       transform="rotate(-150,104.8421,149.8421)"
+       id="use604"
+       style="stroke-width:0.99799911;stroke-dasharray:none" />
+    <use
+       x="0"
+       y="0"
+       href="#path409"
+       transform="rotate(-120,104.8421,149.8421)"
+       id="use605"
+       style="stroke-width:0.99799911;stroke-dasharray:none" />
+    <use
+       x="0"
+       y="0"
+       href="#path409"
+       transform="rotate(-60,104.8421,149.8421)"
+       id="use607"
+       style="stroke-width:0.99799911;stroke-dasharray:none" />
+    <use
+       x="0"
+       y="0"
+       href="#path409"
+       transform="rotate(-30,104.8421,149.8421)"
+       id="use608"
+       style="stroke-width:0.99799911;stroke-dasharray:none" />
+    <ellipse
+       style="fill:none;stroke:#ffffff;stroke-width:3.96080864;stroke-linecap:round;stroke-dasharray:none;stroke-opacity:1"
+       id="path608"
+       cx="95.036766"
+       cy="144.94505"
+       rx="3.6315789"
+       ry="3.7105262" />
+    <ellipse
+       style="fill:none;stroke:#ffffff;stroke-width:3.59039583;stroke-linecap:round;stroke-dasharray:none;stroke-opacity:1"
+       id="ellipse608"
+       cx="115.02184"
+       cy="144.94505"
+       rx="3.6315789"
+       ry="3.7105262" />
+    <path
+       style="fill:none;stroke:#ffffff;stroke-width:2.97163738;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:none;stroke-opacity:1"
+       id="path609"
+       d="m 64.197854,144.24979 -10.479996,5.82733 0.193381,-11.98961 z"
+       transform="matrix(0.96027021,-0.02511986,0.02652304,0.90946773,10.579048,20.307416)" />
+    <use
+       x="0"
+       y="0"
+       href="#path609"
+       id="use609"
+       transform="matrix(-1,0.00541937,0,1,210.08149,-0.3438402)"
+       style="stroke-width:2.778125;stroke-dasharray:none;stroke:#ffffff;stroke-opacity:1" />
+    <path
+       style="fill:none;stroke:#ffffff;stroke-width:2.77813;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:none;stroke-opacity:1"
+       d="m 99.925353,159.99221 c 1.818287,3.9344 8.787327,3.7605 10.048357,-0.11165"
+       id="path610" />
+  </g>
+</svg>

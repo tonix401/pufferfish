@@ -43,7 +43,7 @@ def _static(name: str) -> bytes:
 
 def _page(title: str, body: str, status: int = 200) -> HTMLResponse:
     html = (f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-            f"<link rel=stylesheet href=/ui/style.css><title>{title}</title><main class=plain>{body}</main>")
+            f"<link rel=icon type=image/svg+xml href=/ui/favicon.svg><link rel=stylesheet href=/ui/style.css><title>{title}</title><main class=plain>{body}</main>")
     return HTMLResponse(html, status, headers=HEADERS)
 
 
@@ -378,6 +378,8 @@ def routes(store: db.Store, cfg: UiConfig, public_url: str, enabled: tuple[str, 
         Route("/ui", index), Route("/ui/", index),
         Route("/ui/login", login), Route("/ui/callback", callback), Route("/ui/logout", logout),
         Route("/ui/app.js", asset("app.js", "text/javascript")), Route("/ui/style.css", asset("style.css", "text/css")),
+        Route("/ui/pufferfish.svg", asset("pufferfish.svg", "image/svg+xml")),
+        Route("/ui/favicon.svg", asset("favicon.svg", "image/svg+xml")),
         Route("/ui/audit.jsonl", export),
         Route("/ui/api/me", api(me)),
         Route("/ui/api/overview", api(overview)),

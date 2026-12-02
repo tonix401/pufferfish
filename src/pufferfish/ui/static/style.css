@@ -30,7 +30,9 @@ input[type=search], input[type=text], input[type=date] { min-width: 0; }
 .plain { max-width: 520px; margin: 12vh auto; padding: 0 20px; }
 
 #top { display: flex; align-items: center; gap: 12px; padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--line); }
-#top .brand { font-weight: 700; color: var(--text); } #menu { display: none; }
+#top .brand { font-weight: 700; color: var(--text); display: inline-flex; align-items: center; gap: 6px; }
+.logo { width: 26px; height: 26px; background: currentColor; -webkit-mask: url(/ui/pufferfish.svg) center / contain no-repeat; mask: url(/ui/pufferfish.svg) center / contain no-repeat; }
+ #menu { display: none; }
 #layout { display: flex; flex: 1; min-height: 0; }
 #nav { width: 190px; flex: none; background: var(--panel); border-right: 1px solid var(--line); padding: 10px 8px; overflow: auto; }
 #nav a { display: flex; justify-content: space-between; padding: 7px 10px; border-radius: 6px; color: var(--text); }

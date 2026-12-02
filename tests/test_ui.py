@@ -167,6 +167,10 @@ def test_static_assets_carry_a_strict_csp(client, cfg):
     assert js.status_code == 200 and "javascript" in js.headers["content-type"]
     assert "innerHTML" not in js.text and "setAttribute('style'" not in js.text
     assert client.get("/ui/style.css").status_code == 200
+    for name in ("pufferfish.svg", "favicon.svg"):
+        svg = client.get(f"/ui/{name}")
+        assert svg.status_code == 200 and svg.headers["content-type"].startswith("image/svg+xml") and "<svg" in svg.text
+    assert 'rel="icon"' in r.text
 
 
 # ---------------------------------------------------------------- data
