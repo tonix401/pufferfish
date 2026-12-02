@@ -28,6 +28,7 @@ KEEP_DAYS = 30
 MAX_TEXT = 4000
 MAX_PAYLOAD = 16_000
 MAX_BATCH = 200
+PLACEHOLDER = "(started in a terminal)"
 NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 SECRET = re.compile(r"(pf_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._~+/=-]{16,}|"
                     r"(?i:(?:api[_-]?key|token|secret|password)[\"']?\s*[:=]\s*[\"']?)[^\s\"',]{6,})")
@@ -443,12 +444,14 @@ def report(conn: sqlite3.Connection, agent: Agent, *, device: str, runtime: str,
             cur = conn.execute(
                 "INSERT INTO sessions (runtime, device, profile, prompt, cwd, status, origin, created_by, created_at,"
                 " updated_at, external_id) VALUES (?, ?, 'terminal', ?, ?, 'running', 'hook', ?, ?, ?, ?)",
-                (runtime, device, (prompt or "(started in a terminal)")[:20_000], cwd, agent.name, now, now, external_id))
+                (runtime, device, (prompt or PLACEHOLDER)[:20_000], cwd, agent.name, now, now, external_id))
             sid = cur.lastrowid
             audit.record(conn, agent=agent.name, action="session.start", target=f"session:{sid}",
                          payload={"device": device, "runtime": runtime, "origin": "hook"})
             row = _load(conn, sid)
         sid = row["id"]
+        if prompt and row["prompt"] == PLACEHOLDER:  # the first spooled event is SessionStart, the prompt comes later
+            _touch(conn, sid, prompt=prompt[:20_000])
         if row["status"] in FINISHED:
             if not events:
                 return {**_session(row), "seqs": []}

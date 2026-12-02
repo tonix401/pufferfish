@@ -38,8 +38,9 @@ def map_claude(d: dict[str, Any]) -> dict[str, Any] | None:
         out["events"].append({"kind": "user_message", "payload": {"text": d.get("prompt")}})
     elif ev == "PostToolUse":
         agent = d.get("agent_type") or d.get("agent_id")
+        sub = "sub:" + str(d["agent_id"]) if d.get("agent_id") else None   # a subagent's calls nest under its start
         out["events"] += [
-            {"kind": "tool_call", "agent": agent, "ref": ref,
+            {"kind": "tool_call", "agent": agent, "ref": ref, "parent_ref": sub,
              "payload": {"name": d.get("tool_name"), "input": d.get("tool_input")}},
             {"kind": "tool_result", "agent": agent, "parent_ref": ref,
              "payload": {"text": json.dumps(d.get("tool_response"), default=str)[:4000], "is_error": False}}]

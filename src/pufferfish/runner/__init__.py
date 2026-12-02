@@ -201,13 +201,15 @@ async def serve(cfg: dict[str, Any], key: str, *, once: bool = False) -> int:
 
             async def register() -> None:
                 while True:
+                    await asyncio.sleep(45)
                     try:
                         await hub.call("device_register", {"name": cfg["device"], "runtimes": cfg["runtimes"],
                                                            "profiles": sorted(cfg["profiles"])})
                     except Exception as e:  # noqa: BLE001
                         log(f"register failed: {e}")
-                    await asyncio.sleep(45)
 
+            await hub.call("device_register", {"name": cfg["device"], "runtimes": cfg["runtimes"],
+                                                "profiles": sorted(cfg["profiles"])})  # before the first claim
             reg = asyncio.create_task(register())
             log(f"device {cfg['device']} serving {', '.join(cfg['runtimes'])}; profiles: {', '.join(cfg['profiles'])}")
             try:

@@ -87,6 +87,9 @@ def test_hook_payloads_map_to_events(tmp_path):
                              "tool_input": {"command": "ls"}, "tool_response": {"stdout": "a"}})
     end = hooks.map_claude({"session_id": "s", "hook_event_name": "SessionEnd"})
     assert start["events"][0]["kind"] == "status" and [e["kind"] for e in post["events"]] == ["tool_call", "tool_result"]
+    sub = hooks.map_claude({"session_id": "s", "hook_event_name": "PostToolUse", "tool_use_id": "t2", "tool_name": "Bash",
+                            "agent_id": "a1", "agent_type": "explorer", "tool_input": {}, "tool_response": {}})
+    assert sub["events"][0]["parent_ref"] == "sub:a1" and sub["events"][0]["agent"] == "explorer"
     assert end["status"] == "done" and hooks.map_claude({"session_id": "s", "hook_event_name": "Nope"}) is None
     assert hooks.map_claude({"hook_event_name": "Stop"}) is None
     hooks.write_spool("claude", post, tmp_path)
@@ -245,3 +248,19 @@ async def test_approval_server_asks_the_dashboard_and_fails_closed(hub, monkeypa
     monkeypatch.setenv("PF_KEY", "pf_wrong")
     server = approve.build()
     assert server is not None
+
+
+async def test_approval_server_answers_with_one_plain_text_block_and_fails_closed(monkeypatch):
+    """What Claude Code requires of a permission prompt tool; an unreachable hub must deny, not allow."""
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    env = {"PF_URL": "http://127.0.0.1:1/mcp", "PF_KEY": "pf_x", "PF_SESSION": "1"}
+    params = StdioServerParameters(command=sys.executable, args=["-m", "pufferfish.runner.approve"], env=env)
+    async with stdio_client(params) as (r, w):
+        async with ClientSession(r, w) as session:
+            await session.initialize()
+            res = await session.call_tool("approve", {"tool_name": "Bash", "input": {"command": "ls"}})
+    assert len(res.content) == 1 and res.content[0].type == "text" and res.structured_content is None
+    answer = json.loads(res.content[0].text)
+    assert answer["behavior"] == "deny" and "unavailable" in answer["message"]

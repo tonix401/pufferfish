@@ -16,6 +16,7 @@ import httpx2
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server import MCPServer
+from mcp.types import TextContent
 
 WAIT_SECONDS = 600
 
@@ -47,12 +48,16 @@ def build() -> MCPServer:
     server = MCPServer("pfapprove")
 
     @server.tool()
-    async def approve(tool_name: str, input: dict[str, Any], tool_use_id: str | None = None) -> str:
-        """Ask the pufferfish dashboard whether this tool call may run."""
+    async def approve(tool_name: str, input: dict[str, Any], tool_use_id: str | None = None) -> list[TextContent]:
+        """Ask the pufferfish dashboard whether this tool call may run.
+
+        Returns exactly one plain text block: Claude Code rejects a result that also carries structured content.
+        """
         try:
-            return json.dumps(await ask(tool_name, input))
+            answer = await ask(tool_name, input)
         except Exception as e:  # noqa: BLE001  (fail closed)
-            return json.dumps({"behavior": "deny", "message": f"approval service unavailable: {e}"})
+            answer = {"behavior": "deny", "message": f"approval service unavailable: {e}"}
+        return [TextContent(type="text", text=json.dumps(answer))]
 
     return server
 

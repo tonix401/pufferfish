@@ -149,6 +149,10 @@ def test_terminal_sessions_are_found_or_created_by_external_id(conn, clock):
     a = sessions.report(conn, RUNNER, device="mre", runtime="claude", external_id="s-1", events=ev, cwd="/tmp",
                         prompt="fix the bug")
     b = sessions.report(conn, RUNNER, device="mre", runtime="claude", external_id="s-1", events=ev)
+    late = sessions.report(conn, RUNNER, device="mre", runtime="claude", external_id="s-2", events=ev)
+    assert late["prompt"] == "(started in a terminal)"
+    late = sessions.report(conn, RUNNER, device="mre", runtime="claude", external_id="s-2", events=[], prompt="the real prompt")
+    assert late["prompt"] == "the real prompt"
     assert a["id"] == b["id"] and a["origin"] == "hook" and a["profile"] == "terminal"
     assert len(sessions.get(conn, a["id"])["events"]) == 2
     ended = sessions.report(conn, RUNNER, device="mre", runtime="claude", external_id="s-1", events=[], status="done")
