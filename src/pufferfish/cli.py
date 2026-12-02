@@ -6,7 +6,7 @@ import argparse
 import os
 import sys
 
-from . import audit, auth, db, embed, search, usage
+from . import audit, auth, db, embed, errors, modules, search, usage
 
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 DEFAULT_DB = os.environ.get("PUFFERFISH_DB", "pufferfish.db")
@@ -85,10 +85,15 @@ def _serve(args: argparse.Namespace) -> int:
     n = search.sync(store.conn, store.embedder)  # catch up with items written while no index was kept
     if n:
         print(f"indexed {n} items for search", file=sys.stderr)
+    try:
+        enabled = modules.parse(args.modules)
+    except errors.PufferError as e:
+        raise SystemExit(f"--modules: {e}") from e
     verifier = make_verifier(args, store, public_url=public_url)
     ui = make_ui(args, public_url=public_url)
     app = server.build_app(store, notes_space=args.notes_space.lstrip("#"), public_url=public_url, allowed_hosts=args.allowed_host, verifier=verifier,
-                           issuer_url=args.oidc_issuer, ui=ui)
+                           issuer_url=args.oidc_issuer, ui=ui,
+                           enabled_modules=enabled)
     usage.prune(store.conn)
     print(f"pufferfish serving {public_url}/mcp (db: {args.db})", file=sys.stderr)
     try:
@@ -105,6 +110,17 @@ def _run_uvicorn(uvicorn, app, args: argparse.Namespace) -> None:
         # Without a cap, uvicorn waits forever on lingering TLS keep-alive connections.
         timeout_graceful_shutdown=args.shutdown_timeout,
     )
+
+
+def _client_setup(args: argparse.Namespace) -> int:
+    from . import clientsetup
+
+    try:
+        print(clientsetup.render(args.client, args.url, args.agent, modules.parse(args.modules), args.notes_space))
+    except errors.PufferError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    return 0
 
 
 def _reindex(args: argparse.Namespace) -> int:
@@ -139,17 +155,22 @@ def _agent(args: argparse.Namespace) -> int:
     try:
         if args.agent_cmd == "add":
             scopes = [s for s in args.scopes.split(",") if s]
-            key = auth.create_agent(conn, args.name, scopes=scopes, by="cli")
-            print(f"created agent {args.name} ({', '.join(scopes)}); key (shown once):", file=sys.stderr)
+            mods = [m for m in args.modules.split(",") if m] if args.modules else None
+            key = auth.create_agent(conn, args.name, scopes=scopes, by="cli", modules=mods)
+            shown = f", modules {','.join(m for m in modules.parse(mods) if m != 'core') or 'core only'}" if mods else ""
+            print(f"created agent {args.name} ({', '.join(scopes)}{shown}); key (shown once):", file=sys.stderr)
             print(key)
+        elif args.agent_cmd == "modules":
+            mods = auth.set_agent_modules(conn, args.name, [m for m in args.modules.split(",") if m], by="cli")
+            print(f"{args.name}: " + ("all modules the server has" if mods is None else ", ".join(mods) or "core only"))
         elif args.agent_cmd == "revoke":
             auth.revoke_agent(conn, args.name, by="cli")
             print(f"revoked {args.name}")
         elif args.agent_cmd == "list":
             for r in auth.list_agents(conn):
                 state = f"revoked {r['revoked_at']}" if r["revoked_at"] else "active"
-                print(f"{r['name']:<24} {r['scopes']:<20} {state}")
-    except auth.AuthError as e:
+                print(f"{r['name']:<24} {r['scopes']:<20} {state:<10} modules: {r['modules'] or 'all'}")
+    except (auth.AuthError, errors.PufferError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     finally:
@@ -272,8 +293,18 @@ def parser() -> argparse.ArgumentParser:
                    help="weight of the semantic score with --fusion weighted (0-1)")
     s.add_argument("--expand", type=float, default=float(os.environ.get("PUFFERFISH_EXPAND", search.DEFAULTS["expand"])),
                    help="weight of link-graph expansion of search results (0 = off)")
+    s.add_argument("--modules", default=os.environ.get("PUFFERFISH_MODULES", "all"),
+                   help="modules to switch on: knowledge,work,automation,admin or all (env PUFFERFISH_MODULES)")
     s.add_argument("--oidc-agent-claim", default="sub", help="claim holding the agent name (default: sub)")
     s.set_defaults(fn=_serve)
+
+    cs = sub.add_parser("client-setup", help="print the config and the instruction block for connecting a client")
+    cs.add_argument("client", choices=["claude-code", "hermes", "generic"])
+    cs.add_argument("--url", default=os.environ.get("PUFFERFISH_URL", "http://127.0.0.1:8765"), help="server base URL")
+    cs.add_argument("--agent", default="my-agent", help="the agent name the key was made for")
+    cs.add_argument("--modules", default="all", help="the modules this client will have (shapes the instruction block)")
+    cs.add_argument("--notes-space", default="knowledge")
+    cs.set_defaults(fn=_client_setup)
 
     r = sub.add_parser("reindex", help="update the search index (text, links, vectors); --full rebuilds it from scratch")
     r.add_argument("--full", action="store_true")
@@ -290,6 +321,10 @@ def parser() -> argparse.ArgumentParser:
     add = asub.add_parser("add")
     add.add_argument("name")
     add.add_argument("--scopes", default="read,write", help="comma-separated: read,write,approve,admin")
+    add.add_argument("--modules", help="limit the key to some modules, e.g. knowledge (default: all the server has)")
+    am = asub.add_parser("modules", help="change which modules a key may use")
+    am.add_argument("name")
+    am.add_argument("modules", help="comma-separated: knowledge,work,automation,admin; or all")
     asub.add_parser("revoke").add_argument("name")
     asub.add_parser("list")
     a.set_defaults(fn=_agent)

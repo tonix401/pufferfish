@@ -304,12 +304,15 @@ def _ppr(adj: dict[int, set[int]], seeds: dict[int, float], damping: float = PPR
     return p
 
 
+KIND_TYPES = {"note": ("note",), "document": ("document",), "task": ("todo", "job")}
+
+
 def run_search(
     conn: sqlite3.Connection, agent: Agent | None, query: str, *, mode: str = "hybrid", space: str | None = None,
     limit: int = 10, embedder: embed.Embedder | None = None, fusion: str | None = None,
-    alpha: float | None = None, expand: float | None = None,
+    alpha: float | None = None, expand: float | None = None, kinds: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Rank items for a query.
+    """Rank items for a query. kinds narrows to note | document | task (or any item type name).
 
     hybrid fuses the text and semantic rankings: fusion "rrf" (reciprocal rank fusion) or "weighted"
     (alpha * semantic + (1 - alpha) * text, both min-max normalised). expand > 0 adds that weight of
@@ -329,6 +332,10 @@ def run_search(
     limit = max(1, min(limit, 50))
     sync(conn, embedder)
     vis, params = _scoped(agent, space)
+    if kinds:
+        types = sorted({t for k in kinds for t in KIND_TYPES.get(k, (k,))})
+        vis += " AND s.item_type IN (" + ",".join(f":kind{n}" for n in range(len(types))) + ")"
+        params = {**params, **{f"kind{n}": t for n, t in enumerate(types)}}
     pool = max(limit * 5, 50)
 
     text_hits: dict[int, dict[str, Any]] = {}

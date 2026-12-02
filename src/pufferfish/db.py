@@ -248,6 +248,16 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX triggers_due ON triggers (kind, enabled, next_due);
     """,
+    # 13: per-key modules (NULL = everything the server has) and dashboard state (what the user has reviewed)
+    """
+    ALTER TABLE agents ADD COLUMN modules TEXT;
+    CREATE TABLE ui_state (
+        user  TEXT NOT NULL,
+        key   TEXT NOT NULL,
+        value TEXT NOT NULL,
+        PRIMARY KEY (user, key)
+    );
+    """,
 ]
 
 

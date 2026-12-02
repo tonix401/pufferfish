@@ -23,5 +23,5 @@ async def test_whoami_returns_the_calling_agent(connect):
     async with connect("viewer") as c:
         viewer = await c.call_tool("whoami", {})
 
-    assert alice.structured_content == {"agent": "alice", "scopes": ["read", "write"]}
-    assert viewer.structured_content == {"agent": "viewer", "scopes": ["read"]}
+    assert alice.structured_content == {"agent": "alice", "scopes": ["read", "write"], "modules": ["core", "knowledge", "work", "automation", "admin"]}
+    assert viewer.structured_content == {"agent": "viewer", "scopes": ["read"], "modules": ["core", "knowledge", "work", "automation", "admin"]}

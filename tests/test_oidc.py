@@ -10,7 +10,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
-from pufferfish import auth, db, oidc
+from pufferfish import auth, db, modules, oidc
 
 ISS = "https://idp.example"
 AUD = "https://hub.example/mcp"
@@ -149,7 +149,7 @@ async def test_jwt_works_end_to_end_over_http(tmp_path, jwks_url, keys):
         th.join(5)
         store.close()
 
-    assert me == {"agent": "ci-bot", "scopes": ["read", "write"]}
+    assert me == {"agent": "ci-bot", "scopes": ["read", "write"], "modules": list(modules.ALL)}
     assert r.status_code == 401
 
 

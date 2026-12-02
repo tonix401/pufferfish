@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from mcp.server.auth.provider import AccessToken
 
 from . import audit, db
+from . import modules as _modules
 
 SCOPES = ("read", "write", "approve", "admin")
 KEY_PREFIX = "pf_"
@@ -33,22 +34,26 @@ def _hash(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()
 
 
-def create_agent(conn: sqlite3.Connection, name: str, *, scopes: list[str], by: str = "system") -> str:
+def create_agent(
+    conn: sqlite3.Connection, name: str, *, scopes: list[str], by: str = "system", modules: list[str] | None = None,
+) -> str:
     """Create an agent and return its API key. The key is not stored and cannot be shown again."""
     if not NAME_RE.match(name):
         raise AuthError(f"invalid agent name {name!r}: use 1-64 of a-z 0-9 _ -, starting with a letter or digit")
     bad = [s for s in scopes if s not in SCOPES]
     if bad:
         raise AuthError(f"unknown scope(s): {', '.join(bad)}; valid: {', '.join(SCOPES)}")
+    mods = None if modules is None else " ".join(m for m in _modules.parse(modules) if m != _modules.CORE)
     key = KEY_PREFIX + secrets.token_urlsafe(32)
     with db.tx(conn):
         if conn.execute("SELECT 1 FROM agents WHERE name = ?", (name,)).fetchone():
             raise AuthError(f"agent {name!r} exists")
         conn.execute(
-            "INSERT INTO agents (name, key_hash, scopes, created_at) VALUES (?, ?, ?, ?)",
-            (name, _hash(key), " ".join(scopes), audit.now()),
+            "INSERT INTO agents (name, key_hash, scopes, created_at, modules) VALUES (?, ?, ?, ?, ?)",
+            (name, _hash(key), " ".join(scopes), audit.now(), mods),
         )
-        audit.record(conn, agent=by, action="agent.create", target=f"agent:{name}", payload={"scopes": scopes})
+        audit.record(conn, agent=by, action="agent.create", target=f"agent:{name}",
+                     payload={"scopes": scopes, **({"modules": mods.split()} if mods is not None else {})})
     return key
 
 
@@ -72,7 +77,25 @@ def lookup(conn: sqlite3.Connection, key: str) -> Agent | None:
 
 
 def list_agents(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    return conn.execute("SELECT name, scopes, created_at, revoked_at FROM agents ORDER BY name").fetchall()
+    return conn.execute("SELECT name, scopes, created_at, revoked_at, modules FROM agents ORDER BY name").fetchall()
+
+
+def agent_modules(conn: sqlite3.Connection, name: str) -> list[str] | None:
+    """The modules a key is limited to; None = no limit of its own (OIDC agents have no row, so no limit)."""
+    row = conn.execute("SELECT modules FROM agents WHERE name = ?", (name,)).fetchone()
+    return None if row is None or row["modules"] is None else row["modules"].split()
+
+
+def set_agent_modules(conn: sqlite3.Connection, name: str, modules: list[str] | None, *, by: str = "system") -> list[str] | None:
+    """Limit a key to some modules (None or ["all"] lifts the limit). core is always available."""
+    mods = None if modules is None or list(modules) == ["all"] else [m for m in _modules.parse(modules) if m != _modules.CORE]
+    with db.tx(conn):
+        cur = conn.execute("UPDATE agents SET modules = ? WHERE name = ? AND revoked_at IS NULL",
+                           (None if mods is None else " ".join(mods), name))
+        if cur.rowcount == 0:
+            raise AuthError(f"no active agent {name!r}")
+        audit.record(conn, agent=by, action="agent.modules", target=f"agent:{name}", payload={"modules": mods})
+    return mods
 
 
 def _check_key(conn: sqlite3.Connection, token: str) -> Agent | None:

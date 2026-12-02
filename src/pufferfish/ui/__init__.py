@@ -21,7 +21,7 @@ from starlette.routing import Route
 
 from urllib.parse import urlsplit
 
-from .. import audit, db, documents, errors, fileapi, items, messages, notes, processes, search, spaces, triggers
+from .. import audit, db, documents, errors, fileapi, items, messages, modules, notes, processes, search, spaces, triggers
 from ..auth import Agent
 from . import queries
 from .session import LOGIN_COOKIE, LOGIN_TTL, SESSION_COOKIE, Oidc, UiConfig, sign, unsign
@@ -47,7 +47,8 @@ def _page(title: str, body: str, status: int = 200) -> HTMLResponse:
     return HTMLResponse(html, status, headers=HEADERS)
 
 
-def routes(store: db.Store, cfg: UiConfig, public_url: str) -> list[Route]:
+def routes(store: db.Store, cfg: UiConfig, public_url: str, enabled: tuple[str, ...] = modules.ALL,
+           notes_space: str = "knowledge") -> list[Route]:
     oidc = Oidc(cfg)
     redirect_uri = public_url.rstrip("/") + "/ui/callback"
     chain: dict[str, Any] = {"at": 0.0, "value": None}
@@ -146,7 +147,8 @@ def routes(store: db.Store, cfg: UiConfig, public_url: str) -> list[Route]:
 
     def me(request: Request) -> dict[str, Any]:
         s = session(request) or {}
-        return {"user": s.get("user"), "csrf": s.get("csrf"), "version": _version()}
+        return {"user": s.get("user"), "csrf": s.get("csrf"), "version": _version(), "modules": list(enabled),
+                "notes_space": notes_space}
 
     def overview(request: Request) -> dict[str, Any]:
         data = queries.overview(store.conn)

@@ -18,41 +18,8 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl, BaseModel
 from starlette.applications import Starlette
 
-from . import (__version__, audit, auth, db, documents, errors, feed, fileapi, hookapi, items, jobs, messages, notes,
-               processes, schemas, search, spaces, triggers, usage)
-
-INSTRUCTIONS = """\
-pufferfish is a shared coordination server for agents. Every call is attributed to your agent
-identity and written to an audit log.
-
-Spaces: "#name" is a shared space (a board or a list), "@agent" is a private direct message.
-- space_list: shared spaces and your DMs.  space_create: new board, todo_list or list of a type.
-- Spaces are public or private; space_members shows/changes roles (owner, writer, reader).
-- post / read: send to and read a channel. Mention agents with @name; reply with reply_to.
-- inbox: DMs, @mentions and replies to you that you have not acked. ack: mark them read.
-- events_wait: long-poll for new activity. Call it once with timeout=0 to get a cursor, then
-  pass the returned cursor each time.
-Lists hold items of one type ("todo" built in; define more with type_define): item_create, item_query (claimable=true finds free work), item_get.
-- item_claim leases an item to you (default 15 min; claim again to renew), item_release gives it back
-  (status="done" to finish). Others cannot change an item while you hold the lease.
-- item_update needs expected_version (the version you read). On CONFLICT, item_get and retry.
-search_items: find items by meaning and by words (mode hybrid | text | semantic), across the spaces you can see.
-item_links: an item's outgoing [[wikilinks]] and its backlinks; ref is an id or a title/path such as "Host System".
-item_related: items most like one item. kb_report: dangling links, unlinked items, suggested links.
-Notes (the knowledge base): Markdown files by path in a note list (default #NOTES_SPACE). note_view("") lists
-folders, note_view("path.md") reads; note_write creates (or replaces with expected_version), note_edit replaces one
-unique piece of text (old_str "" appends), note_move renames and fixes [[links]], note_delete, note_history.
-Documents: space_create(type="document_list"), doc_add (small files; big ones are POSTed to /files), doc_read
-(text by page or query); search_items finds them by content; GET /files/<id> returns the file.
-Processes: space_create(type="process", definition=...), then process_start / process_status /
-process_advance / process_cancel. Steps are items: claim them like todos. Steps can have when (branch on inputs
-or an earlier step's result), retries and approval (a human decides: process_pending, process_decide).
-Triggers start runs by themselves: trigger_create (schedule, webhook or event), trigger_list, trigger_set, trigger_fire.
-Jobs: job_start in a list with item_type "job", job_heartbeat to stay alive, job_finish.
-usage_report: tell the dashboard how many tokens/how much money a session used.
-Admins: audit_query searches the audit log.
-Errors start with a code: INVALID, NOT_FOUND, FORBIDDEN, CONFLICT.
-"""
+from . import (__version__, audit, auth, catchup, db, documents, errors, feed, fileapi, hookapi, items, jobs, messages,
+               modules, notes, processes, schemas, search, spaces, triggers, usage)
 
 log = logging.getLogger("pufferfish")
 
@@ -63,6 +30,17 @@ POLL = 2.0       # re-check the DB at least this often (writes from other proces
 class WhoAmI(BaseModel):
     agent: str
     scopes: list[str]
+    modules: list[str] = []
+
+
+class PufferServer(MCPServer):
+    """MCPServer that lists only the tools the calling key may use (see modules.py)."""
+
+    allowed_for: Callable[[], Awaitable[set[str]]]
+
+    async def list_tools(self) -> list[Any]:
+        allowed = await self.allowed_for()
+        return [t for t in await super().list_tools() if t.name in allowed]
 
 
 class Notifier:
@@ -101,7 +79,7 @@ def _head(conn: Any) -> int:
 
 def build_server(
     store: db.Store, *, public_url: str, verifier: Any = None, issuer_url: str | None = None,
-    notes_space: str = "knowledge",
+    notes_space: str = "knowledge", enabled_modules: tuple[str, ...] = modules.ALL,
 ) -> MCPServer:
     """verifier: an mcp TokenVerifier; defaults to API keys (see oidc.ChainVerifier for JWTs).
 
@@ -109,10 +87,11 @@ def build_server(
     metadata, so MCP clients can log in there. Defaults to this server (API keys only)."""
     resource = public_url.rstrip("/") + "/mcp"
     notifier = Notifier()
-    mcp = MCPServer(
+    server_modules = modules.parse(enabled_modules)
+    mcp = PufferServer(
         "pufferfish",
         version=__version__,
-        instructions=INSTRUCTIONS.replace("NOTES_SPACE", notes_space),
+        instructions=modules.instructions(server_modules, notes_space),
         token_verifier=verifier or auth.ApiKeyVerifier(store),
         auth=AuthSettings(
             # API keys are issued by pufferfish itself, so without an OIDC issuer the server is its own.
@@ -141,6 +120,17 @@ def build_server(
         except Exception:  # noqa: BLE001
             log.warning("could not record usage for %s", tool_name, exc_info=True)
 
+    async def my_modules() -> tuple[str, ...]:
+        """What the calling key may use: the server's modules narrowed by the key's own list."""
+        tok = get_access_token()
+        key = await store.run(auth.agent_modules, tok.client_id) if tok is not None else None
+        return modules.effective(server_modules, key)
+
+    async def allowed_tools() -> set[str]:
+        return modules.tools_for(await my_modules())
+
+    mcp.allowed_for = allowed_tools
+
     def tool(fn: Callable[..., Awaitable[Any]]) -> Any:
         """Register a tool. Domain errors reach the client as ToolError (the SDK hides other
         exceptions as crashes); scope denials are audited first."""
@@ -149,6 +139,7 @@ def build_server(
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
             started, ok = time.monotonic(), False
             try:
+                modules.check(fn.__name__, await my_modules())
                 result = await fn(*args, **kwargs)
                 ok = True
                 return result
@@ -166,7 +157,15 @@ def build_server(
     async def whoami() -> WhoAmI:
         """Return the agent identity and scopes of the current API key."""
         a = _caller()
-        return WhoAmI(agent=a.name, scopes=a.scopes)
+        return WhoAmI(agent=a.name, scopes=a.scopes, modules=list(await my_modules()))
+
+    @tool
+    async def catch_up() -> dict[str, Any]:
+        """Start of a session, one call: who you are, your modules, unread messages, items assigned to you, approvals
+        waiting for the user, recent knowledge-base changes by others, and a cursor for events_wait."""
+        agent = _caller()
+        enabled = await my_modules()
+        return await store.run(catchup.run, agent, enabled, notes_space=notes_space)
 
     @tool
     async def space_create(
@@ -287,8 +286,11 @@ def build_server(
     async def search_items(
         query: str, mode: str = "hybrid", space: str | None = None, limit: int = 10,
         fusion: str | None = None, alpha: float | None = None, expand: float | None = None,
+        kinds: list[str] | None = None,
     ) -> dict[str, Any]:
         """Search items in the spaces you can see. mode: hybrid (default) | text | semantic.
+
+        kinds narrows to ["note"], ["document"] or ["task"] (messages are not indexed).
 
         text = words (stemmed, prefix-matched, ranked by BM25, snippets mark hits with « »); semantic =
         meaning, by embedding similarity of the best-matching passage (only if the server has an embedder;
@@ -299,7 +301,7 @@ def build_server(
         """
         agent = _caller()
         return await store.run(search.run_search, agent, query, mode=mode, space=space, limit=limit,
-                               embedder=store.embedder, fusion=fusion, alpha=alpha, expand=expand)
+                               embedder=store.embedder, fusion=fusion, alpha=alpha, expand=expand, kinds=kinds)
 
     @tool
     async def item_links(ref: str, space: str | None = None) -> dict[str, Any]:
@@ -608,18 +610,20 @@ def build_server(
 def build_app(
     store: db.Store, *, public_url: str, allowed_hosts: list[str] | None = None, verifier: Any = None,
     issuer_url: str | None = None, ui: Any = None, notes_space: str = "knowledge", scheduler: bool = True,
-    scheduler_interval: float = triggers.TICK_SECONDS,
+    scheduler_interval: float = triggers.TICK_SECONDS, enabled_modules: tuple[str, ...] = modules.ALL,
 ) -> Starlette:
     """ui: a pufferfish.ui.UiConfig to serve the read-only dashboard under /ui."""
     netloc = urlsplit(public_url).netloc
     hosts: list[str] = sorted({netloc, "127.0.0.1:*", "localhost:*", "[::1]:*", *(allowed_hosts or [])})
     security = TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=[])
     app = build_server(store, public_url=public_url, verifier=verifier, issuer_url=issuer_url,
-                       notes_space=notes_space).streamable_http_app(
+                       notes_space=notes_space, enabled_modules=enabled_modules).streamable_http_app(
         transport_security=security)
     app.router.routes[0:0] = fileapi.routes(store, verifier or auth.ApiKeyVerifier(store))
-    app.router.routes[0:0] = hookapi.routes(store)
-    if scheduler:
+    on = modules.parse(enabled_modules)
+    if "automation" in on:
+        app.router.routes[0:0] = hookapi.routes(store)
+    if scheduler and "automation" in on:
         inner = app.router.lifespan_context
 
         @asynccontextmanager
@@ -637,5 +641,5 @@ def build_app(
     if ui is not None:
         from . import ui as dashboard
 
-        app.router.routes[0:0] = dashboard.routes(store, ui, public_url)
+        app.router.routes[0:0] = dashboard.routes(store, ui, public_url, on, notes_space)
     return app
